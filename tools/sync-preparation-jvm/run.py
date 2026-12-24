@@ -142,6 +142,7 @@ for name, text in files.items():
     path.write_text(text, encoding='utf-8')
     paths.append(str(path))
 paths.append(str(root / 'module/src/main/java/com/jiusis/mistep/MiStepSyncPreparation.java'))
+paths.append(str(root / 'module/src/main/java/com/jiusis/mistep/MiStepTransactionCommit.java'))
 jdk = Path(os.environ['MISTEP_JAVA_BIN'])
 subprocess.run([str(jdk / 'javac.exe'), '-encoding', 'UTF-8', '--release', '17', '-d', str(out), *paths], check=True)
 subprocess.run([str(jdk / 'java.exe'), '-cp', str(out), 'com.jiusis.mistep.SyncPreparationRegression'], check=True)

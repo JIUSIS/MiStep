@@ -55,6 +55,7 @@ def run(root, out, jdk, trace_source=None):
  public static Class<?> findClass(String n,ClassLoader l){try{return Class.forName(n,false,l);}catch(Exception e){throw new RuntimeException(e);}}
  static Field field(Class<?> c,String n){try{Field f=c.getDeclaredField(n);f.setAccessible(true);return f;}catch(Exception e){throw new RuntimeException(e);}}
  public static Object getObjectField(Object o,String n){try{return field(o.getClass(),n).get(o);}catch(Exception e){throw new RuntimeException(e);}}
+ public static void setBooleanField(Object o,String n,boolean value){try{field(o.getClass(),n).setBoolean(o,value);}catch(Exception e){throw new RuntimeException(e);}}
  public static int getIntField(Object o,String n){return (Integer)getObjectField(o,n);}public static long getLongField(Object o,String n){return (Long)getObjectField(o,n);}
  public static boolean getBooleanField(Object o,String n){return (Boolean)getObjectField(o,n);}public static float getFloatField(Object o,String n){return (Float)getObjectField(o,n);}
  public static int getStaticIntField(Class<?> c,String n){try{return field(c,n).getInt(null);}catch(Exception e){throw new RuntimeException(e);}}
@@ -137,6 +138,7 @@ def run(root, out, jdk, trace_source=None):
     subprocess.run([str(jdk / 'javac.exe'), '-encoding', 'UTF-8', '--release', '17', '-d', str(folder),
                     *(str(folder / name) for name in files),
                     str(trace_source or production / 'MiStepInputTrace.java'),
-                    *(str(production / name) for name in ('InputTraceGate.java', 'TopTaskSwipe.java', 'TopEdgeBackSwipe.java'))], check=True)
+                    *(str(production / name) for name in ('InputTraceGate.java', 'TopTaskSwipe.java',
+                       'TopEdgeBackSwipe.java', 'ShellCompat.java'))], check=True)
     subprocess.run([str(jdk / 'java.exe'), '-Dtrace.output=' + str(folder), '-cp', str(folder),
                     'com.jiusis.mistep.RuntimeTraceRegression'], check=True)

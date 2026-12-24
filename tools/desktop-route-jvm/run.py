@@ -12,6 +12,7 @@ files = {
 'android/os/IBinder.java': 'package android.os; public interface IBinder {boolean isBinderAlive();void linkToDeath(DeathRecipient r,int f);boolean unlinkToDeath(DeathRecipient r,int f);interface DeathRecipient {void binderDied();}}',
 'android/os/Binder.java': 'package android.os;public class Binder implements IBinder {public static int uid=10127;public boolean alive=true;public static int getCallingUid(){return uid;}public boolean isBinderAlive(){return alive;}public void linkToDeath(DeathRecipient r,int f){}public boolean unlinkToDeath(DeathRecipient r,int f){return true;}}',
 'android/os/SystemClock.java': 'package android.os;public class SystemClock {public static long now=10000;public static long uptimeMillis(){return now;}}',
+'android/os/Build.java': 'package android.os;public class Build {public static class VERSION {public static int SDK_INT=34;}}',
 'android/os/UserHandle.java': 'package android.os;public class UserHandle {public static int getUserId(int uid){return uid/100000;}}',
 'android/os/Bundle.java': '''package android.os;import java.util.*;public class Bundle {
  Map<String,Object>m=new HashMap<>();public Bundle(){}public Bundle(Bundle b){m.putAll(b.m);}
@@ -46,8 +47,9 @@ import android.os.*;import android.content.*;import com.android.server.wm.Window
 public class DesktopRouteRegression {
  static int checks;static void check(boolean v,String m){checks++;if(!v)throw new AssertionError(m);}
  static class Token {IBinder binder=new Binder();IBinder asBinder(){return binder;}}
- static class Info {int taskId=7,userId=0,displayId=0;Token token=new Token();Intent baseIntent;ComponentName baseActivity=new ComponentName("com.android.settings","Settings"),topActivity;boolean parent;boolean hasParentTask(){return parent;}}
- static class Task {int mTaskId=7,mode=6,type=1;Info info=new Info();int getWindowingMode(){return mode;}Info getTaskInfo(){return info;}int getActivityType(){return type;}}
+ static class Info {int taskId=7,userId=0,displayId=0,mode=6;Token token=new Token();Intent baseIntent;ComponentName baseActivity=new ComponentName("com.android.settings","Settings"),topActivity;boolean parent;ArrayList<Object>launchCookies=new ArrayList<>();boolean hasParentTask(){return parent;}int getActivityType(){return 1;}int getWindowingMode(){return mode;}}
+ static class Display {int id=0;int getDisplayId(){return id;}}
+ static class Task {int mTaskId=7,mUserId=0,mode=6,type=1,taskInfoReads;boolean probeReentry,nestedSide;Info info=new Info();Display display=new Display();int getWindowingMode(){return mode;}Info getTaskInfo(){taskInfoReads++;info.mode=mode;if(probeReentry)nestedSide=MiStepSideRoleChange.isSide(this);return info;}int getActivityType(){return type;}Display getDisplayContent(){return display;}}
  static class Root {Task home=new Task();Root(){home.type=2;}Task getTopDisplayFocusedRootTask(){return home;}}
  static class Atms {Object mGlobalLock=new Object();Root mRootWindowContainer=new Root();}
  Context ctx=new Context();Atms atms=new Atms();Task task=new Task();Binder owner=new Binder();Bundle row=new Bundle();long sequence=1;
@@ -109,6 +111,9 @@ public class DesktopRouteRegression {
   check(h.ctx.sent.get(0).getBundleExtra("binding").getInt("userId")==999,"clone handoff retains user");
   h=new DesktopRouteRegression();check(!MiStepDesktopLaunchBridge.before(h.ctx,h.atms,new Object[]{"com.miui.home",h.entry},999),"clone icon cannot route owner task");
   check(!MiStepDesktopLaunchBridge.before(h.ctx,h.atms,new Object[]{"com.miui.home",h.entry},-1),"unknown launch user stays native");
+  h=new DesktopRouteRegression();h.register(new ArrayList<>(),null,true);
+  check(MiStepDesktopLaunchBridge.before(h.ctx,h.atms,new Object[]{Integer.valueOf(3),h.entry,"com.miui.home"}),"mixed non-String arguments do not throw and still route the desktop entry");
+  check(!MiStepDesktopLaunchBridge.before(h.ctx,h.atms,new Object[]{Integer.valueOf(3),new Object()}),"arguments without a launcher string stay native");
   h=new DesktopRouteRegression();h.task.info.baseActivity=new ComponentName("com.android.settings","MiniProgram");
   check(!h.route()&&h.ctx.sent.isEmpty(),"same-package independent task cannot capture the application launcher");
   check(h.recent(7)&&h.ctx.sent.size()==1,"explicit Recents task selection retains the independent task identity");
@@ -127,6 +132,78 @@ public class DesktopRouteRegression {
   check(h.route()&&h.ctx.sent.size()==1&&h.ctx.sent.get(0).getBundleExtra("binding").getBinder("task")==h.task.info.token.binder,
       "the sixth task can route by exact launcher entry while clipped");
   check(!TaskLaunchIdentity.matches(h.ctx.pm,null,h.task.info),"missing launcher component never matches by package");
+  Build.VERSION.SDK_INT=33;
+  h=new DesktopRouteRegression();
+  check(MiStepSideRoleChange.isSide(h.task)&&h.recent(7),"SDK 33 exact side lease was not retained for Recents");
+  Task unowned=new Task();
+  check(!MiStepSideRoleChange.isSide(unowned),"same-ID native task with another binder inherited the side lease");
+  h.task.mUserId=10;check(!MiStepSideRoleChange.isSide(h.task),"legacy lease leaked across users");
+  h.task.mUserId=0;h.task.display.id=1;check(!MiStepSideRoleChange.isSide(h.task),"legacy lease leaked across displays");
+  h.task.display.id=0;
+  unowned.mode=1;unowned.mTaskId=8;unowned.info.taskId=8;
+  WindowContainer.tasks.put(unowned.info.token.binder,unowned);
+  Bundle pending=new Bundle(h.row);pending.putInt("taskId",8);pending.putBinder("task",unowned.info.token.binder);
+  pending.putBinder("request",new Binder());pending.putBinder("owner",new Binder());
+  check(!MiStepDesktopLaunchBridge.prepareLegacySide(h.atms,pending),"different scene owner prepared a side lease");
+  pending.putBinder("owner",h.owner);
+  check(MiStepDesktopLaunchBridge.prepareLegacySide(h.atms,pending)&&!MiStepSideRoleChange.isSide(unowned),
+     "prepared lease modified a fullscreen task");
+  unowned.mode=6;check(MiStepSideRoleChange.isSide(unowned),"exact prepared mode-6 task did not join workspace");
+  SystemClock.now+=5051;
+  check(!MiStepSideRoleChange.isSide(unowned)&&MiStepSideRoleChange.isSide(h.task),
+     "expired handoff lease remained active or affected a peer");
+  // 验证 beta41 collectReveal 精准租约生命周期：仅对持有租约的 mode=1 全屏任务返回 true，转 mode=6/释放/超时后立即失效。
+  Task collectTask=new Task();collectTask.mode=1;collectTask.mTaskId=99;collectTask.info.taskId=99;
+  Task bystander=new Task();bystander.mode=1;bystander.mTaskId=100;bystander.info.taskId=100;
+  WindowContainer.tasks.put(collectTask.info.token.binder,collectTask);
+  WindowContainer.tasks.put(bystander.info.token.binder,bystander);
+  Binder collectReq=new Binder();
+  Bundle collectBundle=new Bundle(h.row);collectBundle.putInt("taskId",99);collectBundle.putBinder("task",collectTask.info.token.binder);
+  collectBundle.putBinder("request",collectReq);collectBundle.putBinder("owner",h.owner);collectBundle.putBoolean("collectReveal",true);
+  check(MiStepDesktopLaunchBridge.prepareLegacySide(h.atms,collectBundle),"collectReveal prepareLegacySide refused");
+  check(MiStepDesktopLaunchBridge.isLegacyCollectReveal(collectTask)&&!MiStepSideRoleChange.isSide(collectTask),
+     "collectReveal did not match exact fullscreen task or polluted isSide");
+  check(!MiStepDesktopLaunchBridge.isLegacyCollectReveal(bystander),"collectReveal leaked to unrelated fullscreen task");
+  collectTask.mode=6;
+  check(!MiStepDesktopLaunchBridge.isLegacyCollectReveal(collectTask)&&MiStepSideRoleChange.isSide(collectTask),
+     "mode-6 task retained collectReveal or failed side handoff");
+  collectTask.mode=1;
+  check(MiStepDesktopLaunchBridge.releaseLegacySide(h.owner,collectReq),"releasing collectReveal lease did not report revealed=true");
+  check(!MiStepDesktopLaunchBridge.isLegacyCollectReveal(collectTask),"released collectReveal lease remained active");
+  Binder expReq=new Binder();collectBundle.putBinder("request",expReq);
+  check(MiStepDesktopLaunchBridge.prepareLegacySide(h.atms,collectBundle)&&MiStepDesktopLaunchBridge.isLegacyCollectReveal(collectTask),
+     "second collectReveal lease failed");
+  SystemClock.now+=5051;
+  check(!MiStepDesktopLaunchBridge.isLegacyCollectReveal(collectTask),"expired collectReveal lease remained active");
+  Binder plainReq=new Binder();collectBundle.putBinder("request",plainReq);collectBundle.putBoolean("collectReveal",false);
+  check(MiStepDesktopLaunchBridge.prepareLegacySide(h.atms,collectBundle)&&!MiStepDesktopLaunchBridge.isLegacyCollectReveal(collectTask),
+     "non-collectReveal lease activated collectReveal");
+  check(!MiStepDesktopLaunchBridge.releaseLegacySide(h.owner,plainReq),"releasing non-collectReveal lease reported revealed=true");
+  h=new DesktopRouteRegression();
+  Task launched=new Task();launched.mTaskId=42;launched.info.taskId=42;
+  Binder cookie=new Binder(),request=new Binder();
+  Bundle launch=new Bundle();launch.putBinder("owner",h.owner);launch.putBinder("request",request);
+  launch.putBinder("cookie",cookie);launch.putInt("userId",0);launch.putInt("displayId",0);
+  check(MiStepDesktopLaunchBridge.prepareLegacySideLaunch(h.atms,launch),"exact launch cookie lease was refused");
+  launched.info.launchCookies.add(cookie);
+  launched.probeReentry=true;
+  Object lease=MiStepDesktopLaunchBridge.recentsLease(launched);
+  check(lease!=null&&MiStepDesktopLaunchBridge.recentsLeaseAlive(lease)&&MiStepSideRoleChange.isSide(launched),
+      "preannounced exact launch cookie did not classify its new mode-6 task");
+  check(!launched.nestedSide&&launched.taskInfoReads>=2,"launch-cookie visibility recursion was not bounded");
+  Task peer=new Task();peer.mTaskId=42;peer.info.taskId=42;
+  check(!MiStepSideRoleChange.isSide(peer),"a same-ID task without the launch cookie inherited the lease");
+  launched.info.userId=10;check(!MiStepSideRoleChange.isSide(launched),"launch cookie lease leaked across users");
+  launched.info.userId=0;launched.info.displayId=1;check(!MiStepSideRoleChange.isSide(launched),"launch cookie lease leaked across displays");
+  launched.info.displayId=0;launched.mode=1;check(!MiStepSideRoleChange.isSide(launched),"fullscreen launch retained side lease");
+  launched.mode=6;MiStepDesktopLaunchBridge.releaseLegacySideLaunch(h.owner,request);
+  check(!MiStepSideRoleChange.isSide(launched),"released launch cookie lease remained active");
+  Binder expiredCookie=new Binder(),expiredRequest=new Binder();
+  launch.putBinder("cookie",expiredCookie);launch.putBinder("request",expiredRequest);
+  check(MiStepDesktopLaunchBridge.prepareLegacySideLaunch(h.atms,launch),"second exact launch lease was refused");
+  launched.info.launchCookies.clear();launched.info.launchCookies.add(expiredCookie);
+  SystemClock.now+=5051;
+  check(!MiStepSideRoleChange.isSide(launched),"expired launch cookie lease remained active");
   System.out.println("actual desktop route checks="+checks+" passed");
  }
 }
@@ -138,5 +215,5 @@ files['com/jiusis/mistep/MiStepTopRawInput.java']='package com.jiusis.mistep;imp
 for name, text in files.items():
     path=out/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text(text,encoding='utf8')
 jdk=Path(os.environ["MISTEP_JAVA_BIN"])
-subprocess.run([str(jdk/'javac.exe'),'-encoding','UTF-8','--release','17','-d',str(out)]+[str(out/n) for n in files]+[str(src/n) for n in ['MiStepDesktopLaunchBridge.java','DesktopIconLaunchPolicy.java','MiStepSideRoleChange.java','TaskLaunchIdentity.java']],check=True)
+subprocess.run([str(jdk/'javac.exe'),'-encoding','UTF-8','--release','17','-d',str(out)]+[str(out/n) for n in files]+[str(src/n) for n in ['MiStepDesktopLaunchBridge.java','DesktopIconLaunchPolicy.java','HomePackages.java','MiStepSideRoleChange.java','TaskLaunchIdentity.java']],check=True)
 subprocess.run([str(jdk/'java.exe'),'-cp',str(out),'com.jiusis.mistep.DesktopRouteRegression'],check=True)

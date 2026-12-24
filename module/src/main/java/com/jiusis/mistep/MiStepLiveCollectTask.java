@@ -139,11 +139,7 @@ final class MiStepLiveCollectTask {
         set(wct, "setInterceptBackPressedOnTaskRoot", !reverse);
         set(wct, "setTaskTrimmableFromRecents", reverse);
         if (!reverse) XposedHelpers.callMethod(wct, "reorder", homeToken, true);
-        else {
-            Object caption = XposedHelpers.getObjectField(controller, "mCaptionInsetsOwner");
-            if (caption != null) XposedHelpers.callMethod(wct, "removeInsetsSource", token, caption, 0,
-                    android.view.WindowInsets.Type.captionBar());
-        }
+        else ShellCompat.removeTaskViewCaptionInsets(wct, token, controller, android.view.WindowInsets.Type.captionBar());
         set(wct, "reorder", true);
         return wct;
     }

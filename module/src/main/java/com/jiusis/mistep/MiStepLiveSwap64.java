@@ -37,17 +37,24 @@ final class MiStepLiveSwap64 {
         synchronized (ACTIVE) {
             if (ACTIVE.containsKey(controller)) { log.accept("64 preflight refused: controller already active"); return false; }
         }
+        Run run = null;
+        boolean accepted = false;
         try {
-            Run run = new Run(loader, taskViews, controller, flip, home, current, input, done, log);
+            run = new Run(loader, taskViews, controller, flip, home, current, input, done, log);
             if (!run.preflight()) return false;
             synchronized (ACTIVE) {
                 if (ACTIVE.containsKey(controller)) { log.accept("64 preflight refused: controller became active"); return false; }
                 ACTIVE.put(controller, run);
             }
-            if (run.start()) return true;
-            synchronized (ACTIVE) { if (ACTIVE.get(controller) == run) ACTIVE.remove(controller); }
+            accepted = run.start();
         } catch (Throwable error) { log.accept("64 live request refused: " + error); }
-        return false;
+        finally {
+            if (!accepted && run != null) {
+                try { run.releaseRejectedLease(); }
+                finally { run.removeActive(); }
+            }
+        }
+        return accepted;
     }
 
     private static final class Run implements MiStepLiveSwapSession.Scene {
@@ -105,7 +112,7 @@ final class MiStepLiveSwap64 {
                 targetSideScale = uniform(flip.first.end, flip.first);
             } else {
                 pair = null;
-                single = new MiStepLiveHomeTask(organizer, taskViews, controller, displayParent, sideParent, home);
+                single = new MiStepLiveHomeTask(organizer, taskViews, controller, displayParent, sideParent, home, log);
                 tasks = new LiveSwapGeometry.Task[]{home.app};
                 peerLeashes = new Object[0]; peerParents = new Object[0];
                 oldSideScale = uniform(home.app.start, home.app); targetSideScale = oldSideScale;
@@ -123,9 +130,8 @@ final class MiStepLiveSwap64 {
         }
         boolean preflight() {
             if (!current.getAsBoolean()) { log.accept("64 preflight refused: scene no longer current"); return false; }
-            if (pair != null ? !pair.preflight() : !single.preflight()) {
-                log.accept("64 preflight refused: " + (pair != null ? "pair" : "Home task")); return false;
-            }
+            if (single != null) return single.preflight();
+            if (!pair.preflight()) { log.accept("64 preflight refused: pair"); return false; }
             try { if (flip != null) for (int i = 0; i < flip.peers.length; i++) peer(i); return true; }
             catch (Throwable error) { log.accept("64 peer preflight refused: " + error); return false; }
         }
@@ -170,9 +176,17 @@ final class MiStepLiveSwap64 {
         boolean start() throws Exception {
             Object wct = pair != null ? pair.windowTransaction(retainedPeerTokens(false))
                     : single.windowTransaction(false);
-            if (pair != null) pair.arm(controller.getClass().getClassLoader());
             session = new MiStepLiveSwapSession(backend, this, tasks, 300L);
+            if (pair != null) pair.arm(controller.getClass().getClassLoader());
             return session.start(wct);
+        }
+        void releaseRejectedLease() {
+            if (pair == null || session != null && session.submitted()) return;
+            try { pair.releaseUnsubmittedLease(); }
+            catch (Throwable error) { log.accept("64 unsubmitted lease cleanup failed: " + error); }
+        }
+        void removeActive() {
+            synchronized (ACTIVE) { if (ACTIVE.get(controller) == this) ACTIVE.remove(controller); }
         }
         @Override public boolean mayStart() { return current.getAsBoolean() && !cancelled; }
         @Override public MiStepLiveSwapSession.Ready resolve(Object info) {
@@ -333,9 +347,16 @@ final class MiStepLiveSwap64 {
         }
         @Override public void complete(MiStepLiveSwapSession.State state, Throwable error) {
             if (delivered) return; delivered = true;
-            if(flip!=null && flip.overlays!=null)flip.overlays.close();
-            LiveSwapZoom.closeReplay(finishReplay); finishReplay = null;
-            synchronized (ACTIVE) { if (ACTIVE.get(controller) == this) ACTIVE.remove(controller); }
+            try {
+                releaseRejectedLease();
+                if (flip != null && flip.overlays != null) flip.overlays.close();
+            } catch (Throwable cleanupError) {
+                if (error == null) error = cleanupError;
+            } finally {
+                LiveSwapZoom.closeReplay(finishReplay); finishReplay = null;
+                removeActive();
+            }
+            if (waitingCancel && !rollback && !waitingCancelReady()) uncertain = true;
             boolean side = !uncertain && (pair != null ? pair.sideOwned() : single.sideOwned());
             boolean roles = !uncertain && (pair != null ? side || pair.rollbackRolesReady() : side || single.roles(false));
             if (waitingCancel && !roles && pair != null) pair.releaseOriginalLeaseWhenSeen();

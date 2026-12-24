@@ -4,8 +4,10 @@ package com.jiusis.mistep;
 final class RuntimeDiagnosticSources {
     record Source(String name, String scope, String script) {}
     static final Source[] ALL = {
-        new Source("24-loaded-server.txt", "当前server独立启动身份；须核boot/PID/build", "cat /data/system/mistep-diagnostics/loaded.txt"),
-        new Source("25-loaded-systemui.txt", "当前UI独立启动身份；兼容系统或应用UID", "cat /data/user_de/0/com.android.systemui/files/mistep-diagnostics/loaded.txt"),
+        loaded("24-loaded-server.txt", "当前server独立启动身份；须核boot/PID/build",
+                "/data/system/mistep-diagnostics/loaded.txt"),
+        loaded("25-loaded-systemui.txt", "当前UI独立启动身份；兼容系统或应用UID",
+                "/data/user_de/0/com.android.systemui/files/mistep-diagnostics/loaded.txt"),
         new Source("26-events-server.txt", "server近期有界关键状态，跨熄屏；非原始输入", "cat /data/system/mistep-diagnostics/events.txt"),
         new Source("27-events-systemui.txt", "UI近期有界锁屏/缩放/恢复/错误事件", "cat /data/user_de/0/com.android.systemui/files/mistep-diagnostics/events.txt"),
         new Source("04-processes.txt", "本次启动/当前PID/APK版本；加载版须与模块marker交叉核对", """
@@ -16,22 +18,25 @@ final class RuntimeDiagnosticSources {
                 printf 'serverPID='; pidof system_server
                 printf 'systemUiPID='; pidof com.android.systemui
                 printf 'launcherPID='; pidof com.miui.home || true
+                printf 'pocoLauncherPID='; pidof com.mi.android.globallauncher || true
+                printf 'contentCatcherPID='; pidof com.miui.contentcatcher || true
+                printf 'contentExtensionPID='; pidof com.miui.contentextension || true
                 dumpsys package com.jiusis.mistep | grep -E 'versionCode=|versionName=|codePath=|lastUpdateTime=|userId='
                 """),
-        new Source("05-settings.txt", "工作区缩放/手势提示线/导航/旋转/模块自己的偏好", """
+        new Source("05-settings.txt", "工作区缩放/手势提示线/导航/旋转/跨应用拖拽用户/模块自己的偏好", """
                 set -e
-                for key in mistep_zoom hide_gesture_line force_fsg_nav_bar; do printf '%s=' "$key"; settings get global "$key"; done
+                for key in mistep_zoom mistep_drag_user hide_gesture_line force_fsg_nav_bar; do printf '%s=' "$key"; settings get global "$key"; done
                 for key in accelerometer_rotation user_rotation; do printf '%s=' "$key"; settings get system "$key"; done
                 cat /data/user_de/0/com.jiusis.mistep/shared_prefs/workspace_settings.xml
                 for key in ro.mi.os.version.name ro.miui.ui.version.name ro.build.version.incremental ro.build.version.security_patch; do printf '%s=' "$key"; getprop "$key"; done
                 """),
         moduleLog("06-module-current.txt", 1), moduleLog("07-module-previous.txt", 2),
-        new Source("08-module-logcat.txt", "指定模块标签所有buffer；最多近期16000条，非全量系统日志", """
-                logcat -b all -d -v threadtime -t 16000 -s MiStepProbe:V MiStepRuntime:V MiStepHomeTrace:V MiStepReturnTrace:V MiStepRaw:V MiStepRawInput:V '*:S'
-                """),
-        new Source("09-crashes.txt", "崩溃buffer最多4000行；仅MiStep/system_server/SystemUI进程（含已结束的进程）", """
+        new Source("08-module-logcat.txt", "指定模块标签所有buffer；最多近期16000条，非全量系统日志",
+                "logcat -b all -d -v threadtime -t 16000 -s "
+                        + RuntimeLogText.logcatFilters() + " '*:S'"),
+        new Source("09-crashes.txt", "崩溃buffer最多4000行；仅MiStep/system_server/SystemUI与小米内容服务进程（含已结束的进程）", """
                 logcat -b crash -d -v threadtime -t 4000 | awk '
-                { lines[NR]=$0; pids[NR]=$3; if (/Process: (com[.]android[.]systemui|com[.]jiusis[.]mistep|system_server)(,|$)/) keep[$3]=1; }
+                { lines[NR]=$0; pids[NR]=$3; if (/Process: (com[.]android[.]systemui|com[.]jiusis[.]mistep|system_server|com[.]miui[.]contentcatcher|com[.]miui[.]contentextension|com[.]xiaomi[.]aicr)(,|$)/) keep[$3]=1; }
                 END {for (i=1;i<=NR;i++) if (keep[pids[i]]) print lines[i];}'
                 """),
         new Source("18-native-input.txt", "原生输入分发最近1200条：穿透/取消/通道接管；非全量系统日志", """
@@ -81,9 +86,24 @@ final class RuntimeDiagnosticSources {
                 END {if (n>150) print "SOURCE_TRUNCATED_at_150_hierarchy_lines";}'
                 """),
         trace("15-input-trace-ui.txt", "/data/user_de/0/com.android.systemui/files/mistep-input-traces/ui-*.txt"),
-        trace("16-input-trace-server.txt", "/data/system/mistep-input-traces/wm-*.txt"),
-        new Source("28-native-system-logcat.txt", "近期8000条原生系统日志；无标签过滤，大小超限明确截断", "logcat -b all -d -v epoch -t 8000")
+        trace("16-input-trace-server.txt", "/data/system/mistep-input-traces/wm-*.txt")
     };
+    private static Source loaded(String name, String scope, String path) {
+        // The identity broadcast is acknowledged before the hosts flush their marker files.
+        // String.formatted 在 Android 14 才公开。
+        return new Source(name, scope, String.format(java.util.Locale.ROOT, """
+                f='%s'
+                boot=$(cat /proc/sys/kernel/random/boot_id)
+                if [ -n "$boot" ]; then
+                    for delay in 1 2 3 4 5 6 7 8; do
+                        if grep -Fxq "bootId=$boot" "$f" 2>/dev/null; then break; fi
+                        sleep 0.2
+                    done
+                fi
+                cat "$f"
+                """, path));
+    }
+
     private static Source moduleLog(String name, int position) {
         return new Source(name, "近期第" + position + "个LSPosed文件末16000行，仅本模块记录且保留堆栈续行",
                 "f=$(ls -t /data/adb/lspd/log/modules_*.log | sed -n '" + position + "p'); "

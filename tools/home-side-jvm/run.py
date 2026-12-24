@@ -14,12 +14,13 @@ def method(text,signature):
   end+=1
  return text[start:end]
 host=(src/'MiStepHost.java').read_text(encoding='utf-8-sig')
-methods='\n'.join(method(host,s) for s in ['    private boolean ordinaryRoot(', '    private boolean isSideToken(', '    private LiveTask findMainTask(', '    private boolean isHomeRoot(', '    private boolean mayWriteSideSurface('])
+methods='\n'.join(method(host,s) for s in ['    private boolean ordinaryRoot(', '    private boolean isSideToken(', '    private LiveTask findMainTask(', '    private boolean isHomeRoot(', '    private boolean fixedCellOutsideLayout(', '    private boolean mayWriteSideSurface('])
 body=r"""
 package com.jiusis.mistep;
 import java.util.*;
 public class HomeAndSideSurfaceRegression {
- static final int SLOT_TOP=4;boolean topFace;Roll topRoll;
+ static final int SLOT_TOP=5,CELL_SLOT_COUNT=4;boolean topFace;Roll topRoll;
+ static class MiStepLayout{static final int MAX_CELL_COUNT=4;}
  static class Roll{boolean rolling(){return false;}}
  static int checks;
  static void check(boolean v,String why){checks++;if(!v)throw new AssertionError(why);}
@@ -42,7 +43,7 @@ public class HomeAndSideSurfaceRegression {
  static class Organizer{Object mLock=new Object();TaskMap mTasks=new TaskMap();}
  static class Controller{Info mTaskInfo;Organizer mTaskOrganizer=new Organizer();Controller(Info i){mTaskInfo=i;mTaskOrganizer.mTasks.entry=new Appeared(i);}}
  static class PendingSidePromotion{boolean desktopLaunch;PendingSidePromotion(boolean d){desktopLaunch=d;}}
- static class Slot{int index=1;int taskId;Object taskToken;boolean parked;int windowMode=6;Object controller;PendingSidePromotion pendingSidePromotion;}
+ static class Slot{int index=1,sideRow=-1;int taskId;Object taskToken;boolean parked;int windowMode=6;Object controller;PendingSidePromotion pendingSidePromotion;}
  Slot[] slots={new Slot(),new Slot()}; List<Info> roots=new ArrayList<>();
  List<?> rootInfos(){return roots;}int currentUserId(){return 0;}Iterable<Integer> supportedTaskUsers(){return List.of(0);}
  boolean supportsTaskUser(int id){return id==0;}void updateTaskWindowState(int a,Object b,int c,boolean d){}
@@ -86,5 +87,5 @@ public class HomeAndSideSurfaceRegression {
 """.replace('__METHODS__',methods)
 file=out/'HomeAndSideSurfaceRegression.java';file.write_text(body,encoding='utf8')
 jdk=Path(os.environ["MISTEP_JAVA_BIN"])
-subprocess.run([str(jdk/'javac.exe'),'-encoding','UTF-8','--release','17','-d',str(out),str(src/'TaskUserPolicy.java'),str(file)],check=True)
+subprocess.run([str(jdk/'javac.exe'),'-encoding','UTF-8','--release','17','-d',str(out),str(src/'TaskUserPolicy.java'),str(src/'HomePackages.java'),str(file)],check=True)
 subprocess.run([str(jdk/'java.exe'),'-cp',str(out),'com.jiusis.mistep.HomeAndSideSurfaceRegression'],check=True)

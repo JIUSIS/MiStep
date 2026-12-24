@@ -69,6 +69,27 @@ final class MiStepWorkspaceBackdrop {
 
     static void acquire(Context context, Handler handler, IBinder host, Bitmap wallpaper,
             int width, int height, Consumer<MiStepLiveBackdrop> ready, Consumer<String> log) {
+        acquire(context, handler, host, wallpaper, width, height, 0, null, ready, log);
+    }
+
+    /** 可选在主任务下方物理壁纸上轻叠一层景深暗幕，便于区分空格子磨砂面板翻开与收起。 */
+    static void acquire(Context context, Handler handler, IBinder host, Bitmap wallpaper,
+            int width, int height, int scrimColor,
+            Consumer<MiStepLiveBackdrop> ready, Consumer<String> log) {
+        acquire(context, handler, host, wallpaper, width, height, scrimColor, null, ready, log);
+    }
+
+    /** 主屏左右切换：在物理壁纸底层预画目标侧空副格 '+'，主屏滑离后自然露出。 */
+    static void acquire(Context context, Handler handler, IBinder host, Bitmap wallpaper,
+            int width, int height, java.util.function.Consumer<android.graphics.Canvas> emptyControls,
+            Consumer<MiStepLiveBackdrop> ready, Consumer<String> log) {
+        acquire(context, handler, host, wallpaper, width, height, 0, emptyControls, ready, log);
+    }
+
+    private static void acquire(Context context, Handler handler, IBinder host, Bitmap wallpaper,
+            int width, int height, int scrimColor,
+            java.util.function.Consumer<android.graphics.Canvas> emptyControls,
+            Consumer<MiStepLiveBackdrop> ready, Consumer<String> log) {
         AtomicBoolean done = new AtomicBoolean();
         Runnable timeout = () -> {
             if (done.compareAndSet(false, true)) {log.accept("workspace wallpaper parent timeout"); ready.accept(null);}
@@ -88,7 +109,14 @@ final class MiStepWorkspaceBackdrop {
                         handler.removeCallbacks(timeout);
                         if (getResultCode() != -1 || parent == null || anchor == null)
                             throw new IllegalStateException("native wallpaper parent rejected");
-                        backdrop = MiStepLiveBackdrop.create(parent, wallpaper, width, height, log);
+                        java.util.function.Consumer<android.graphics.Canvas> scrim =
+                                (scrimColor >>> 24) == 0 ? null : canvas -> canvas.drawColor(scrimColor);
+                        java.util.function.Consumer<android.graphics.Canvas> controls = emptyControls;
+                        backdrop = MiStepLiveBackdrop.create(parent, wallpaper, width, height,
+                                null, null, controls == null ? scrim : canvas -> {
+                                    if (scrim != null) scrim.accept(canvas);
+                                    controls.accept(canvas);
+                                }, log);
                         try (SurfaceControl.Transaction tx=new SurfaceControl.Transaction()) {
                             // The native opaque wallpaper scales with the main area.
                             // Keep it above this full-screen blur so Home stays clear,

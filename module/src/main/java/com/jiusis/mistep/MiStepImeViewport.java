@@ -64,7 +64,13 @@ final class MiStepImeViewport {
         Object input = XposedHelpers.callMethod(display, "getImeInputTarget");
         Object window = input == null ? null : XposedHelpers.callMethod(input, "getWindowState");
         if (!MiStepImePolicy.isFocusedTopWindow(window, display, lease)) return null;
-        Object container = XposedHelpers.getObjectField(display, "mImeContainer");
+        Object container;
+        try {
+            container = XposedHelpers.callMethod(display, "getImeContainer");
+        } catch (Throwable unavailable) {
+            try { container = XposedHelpers.getObjectField(display, "mImeContainer"); }
+            catch (Throwable absent) { container = XposedHelpers.getObjectField(display, "mImeWindowsContainer"); }
+        }
         if (Boolean.TRUE.equals(XposedHelpers.callMethod(container, "isOrganized"))) return null;
         return XposedHelpers.getObjectField(window, "mActivityRecord");
     }
@@ -135,17 +141,14 @@ final class MiStepImeViewport {
             for (String name : new String[]{"logicalHeight", "appHeight"})
                 XposedHelpers.setIntField(info, name, bounds.height());
             ClassLoader loader = display.getClass().getClassLoader();
-            Object insets = XposedHelpers.newInstance(XposedHelpers.findClass(
-                    "android.view.InsetsState", loader));
-            Object frames = XposedHelpers.newInstance(XposedHelpers.findClass(
-                    "com.android.server.wm.DisplayFrames", loader), insets, info,
+            Object frames = MiStepDisplayFrames.create(loader, info,
                     displayValue(info, "displayCutout", "android.view.DisplayCutout",
                             "NO_CUTOUT", false),
                     displayValue(info, "roundedCorners", "android.view.RoundedCorners",
                             "NO_ROUNDED_CORNERS", false),
                     displayValue(info, "privacyIndicatorBounds",
                             "android.view.PrivacyIndicatorBounds", "NO_BOUNDS", true),
-                    displayValue(info, "displayShape", "android.view.DisplayShape",
+                    () -> displayValue(info, "displayShape", "android.view.DisplayShape",
                             "DEFAULT_DISPLAY_SHAPE", false));
             XposedHelpers.callMethod(token, "applyFixedRotationTransform", info, frames, configuration);
             Object installed = XposedHelpers.getObjectField(token, "mFixedRotationTransformState");

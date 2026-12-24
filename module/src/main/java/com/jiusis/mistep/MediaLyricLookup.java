@@ -308,7 +308,7 @@ final class MediaLyricLookup {
         HttpURLConnection c=(HttpURLConnection)new URL(address).openConnection();
         connection=c;
         try {
-            c.setConnectTimeout(4000);c.setReadTimeout(4000);c.setInstanceFollowRedirects(false);
+            c.setConnectTimeout(4000);c.setReadTimeout(4000);c.setInstanceFollowRedirects(true);
             c.setRequestProperty("User-Agent",userAgent);
             if(referer!=null)c.setRequestProperty("Referer",referer);
             c.setRequestProperty("Accept","application/json,text/plain,*/*");

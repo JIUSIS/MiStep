@@ -2,14 +2,20 @@ package com.jiusis.mistep;
 
 import android.content.Context;
 import android.graphics.Point;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Choreographer;
 import android.view.InputDevice;
 import android.view.MotionEvent;
+import android.view.ViewConfiguration;
 import android.view.WindowManager;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedHelpers;
 
 /** Spy channel: taps pass through; bottom horizontal intent retains the stream until acceptance. */
@@ -25,11 +31,15 @@ public final class HotZoneGesture {
     private final TopEdgeBackSwipe topBack = new TopEdgeBackSwipe();
     private boolean topHorizontal;
     private Object topTaskAtDown;
-    private Object monitor, receiver;
+    private Object platformMonitor, receiver;
     private WorkspaceSettingsClient entrySettings;
     private boolean enabled;
     private long generation;
     private long entryContext;
+    private boolean legacyRightCorner;
+    private boolean legacyPanelRouting;
+    private boolean legacyPanelConsumed;
+    private int legacyPanelSlop;
     private int admittedEntryGesture;
     private boolean bottomPilfered;
     private boolean bottomUnbatched;
@@ -54,7 +64,24 @@ public final class HotZoneGesture {
                     "com.android.systemui.shared.system.InputMonitorCompat", cl);
             Class<?> listener = XposedHelpers.findClass(
                     "com.android.systemui.shared.system.InputChannelCompat$InputEventListener", cl);
-            g.monitor = XposedHelpers.newInstance(compat, "MiStepGesture", 0);
+            Field platformField = XposedHelpers.findField(compat, "mInputMonitor");
+            Class<?> platformType = platformField.getType();
+            // 先确认底层通道可以关闭。旧版 R8 删除了包装类的 dispose 和工厂方法。
+            platformType.getMethod("dispose");
+            Method createReceiver = XposedHelpers.findMethodExactIfExists(
+                    compat, "getInputReceiver", Looper.class, Choreographer.class, listener);
+            Method inputChannel = null;
+            Constructor<?> legacyReceiver = null;
+            Field legacyDelegate = null;
+            if (createReceiver == null) {
+                Class<?> receiverType = XposedHelpers.findClass(
+                        "com.android.systemui.shared.system.InputChannelCompat$InputEventReceiver", cl);
+                inputChannel = platformType.getMethod("getInputChannel");
+                legacyReceiver = receiverType.getConstructor(
+                        inputChannel.getReturnType(), Looper.class, Choreographer.class, listener);
+                legacyDelegate = XposedHelpers.findField(receiverType, "mReceiver");
+                legacyDelegate.getType().getMethod("dispose");
+            }
             Object proxy = Proxy.newProxyInstance(listener.getClassLoader(), new Class<?>[]{listener},
                     (self, method, args) -> {
                         // Target receiver ACKs after returning. Never throw out of this callback.
@@ -66,25 +93,76 @@ public final class HotZoneGesture {
                             else if ("hashCode".equals(method.getName())) return System.identityHashCode(self);
                             else if ("equals".equals(method.getName())) return self == args[0];
                         } catch (Throwable error) {
-                            g.reset();
+                            try { g.reset(); }
+                            catch (Throwable resetError) { log("gesture reset failed: " + resetError); }
                             log("gesture callback stopped: " + error);
                         }
                         return null;
                     });
-            g.receiver = XposedHelpers.callMethod(g.monitor, "getInputReceiver",
-                    Looper.getMainLooper(), Choreographer.getInstance(), proxy);
+            Looper looper = Looper.getMainLooper();
+            Choreographer choreographer = Choreographer.getInstance();
+            Object monitor = XposedHelpers.newInstance(compat, "MiStepGesture", 0);
+            g.platformMonitor = platformField.get(monitor);
+            if (createReceiver != null) {
+                g.receiver = createReceiver.invoke(monitor, looper, choreographer, proxy);
+            } else {
+                Object channel = inputChannel.invoke(g.platformMonitor);
+                g.receiver = legacyDelegate.get(legacyReceiver.newInstance(channel, looper, choreographer, proxy));
+            }
             if (g.receiver == null) throw new IllegalStateException("no receiver");
             g.enabled = true;
             instance = g;
             g.entrySettings = new WorkspaceSettingsClient(context, MAIN,
                     options -> setEntryGesture(options.entryGesture));
+            g.installLegacyPanelRouting(cl);
             log("gesture spy installed; no touch overlay; tap pass-through enabled");
         } catch (Throwable error) {
+            if (instance == g) instance = null;
             g.dispose();
             log("gesture spy unavailable: " + error);
         }
     }
+
+    private void installLegacyPanelRouting(ClassLoader loader) {
+        if (Build.VERSION.SDK_INT != 33 || !MiStepStatusBar.tracksLegacyRightCorner()) return;
+        try {
+            legacyPanelSlop = ViewConfiguration.get(context).getScaledTouchSlop();
+            if (legacyPanelSlop <= 0) return;
+            XposedHelpers.findAndHookMethod("com.android.systemui.statusbar.phone.MiuiPhoneStatusBarView",
+                    loader, "handleEvent", MotionEvent.class, new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    if (!(p.args[0] instanceof MotionEvent e)
+                            || e.getActionMasked() != MotionEvent.ACTION_MOVE) return;
+                    try {
+                        if (enabled && legacyRightCorner && !MiStepHost.hostSceneActive()
+                                && MiStepStatusBar.cornerPanelsClosed()
+                                && MiStepStatusBar.keepsLegacyRightCorner(entryContext)
+                                && swipe.isInwardPanelMove(e.getPointerId(0), e.getPointerCount(),
+                                        e.getRawX(), e.getRawY(), e.getDownTime(), e.getEventTime(),
+                                        legacyPanelSlop)
+                                && e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
+                                && Integer.valueOf(0).equals(XposedHelpers.callMethod(e, "getDisplayId"))
+                                && XposedHelpers.getBooleanField(p.thisObject, "mUseControlCenter")
+                                && XposedHelpers.getBooleanField(p.thisObject, "mMotionToControlCenter")) {
+                            // The native status bar already consumes this stream. Leave its
+                            // DOWN/UP/CANCEL intact without starting the panel for inward motion.
+                            p.setResult(true);
+                            legacyPanelConsumed = true;
+                        }
+                    } catch (Throwable unavailable) {
+                        // OEM fields can differ. Let the original view route the event.
+                    }
+                }
+            });
+            legacyPanelRouting = true;
+        } catch (Throwable unavailable) {
+            log("legacy horizontal panel routing unavailable: " + unavailable);
+        }
+    }
+
     private void onMotion(MotionEvent e) {
+        // 全局触摸流：给全面屏手势按住态提供在线依据（按下/抬手/取消）。
+        MiStepHost.onNavigationTouch(e);
         if (!enabled || !Integer.valueOf(0).equals(XposedHelpers.callMethod(e, "getDisplayId"))
                 || !e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) return;
         // DOWN already admitted this stream. Retain horizontal intent before binder-backed
@@ -110,6 +188,7 @@ public final class HotZoneGesture {
             bottomSwipe.reset();
             bottomPilfered = false;
             restoreBatching();
+            MiStepHost.observeContentTouch(e);
             onTopMotion(e,size);
             return;
         }
@@ -149,9 +228,17 @@ public final class HotZoneGesture {
                         e.getEventTime(), size.x, size.y, rotation,
                         Math.round(72f * density), Math.round(58f * density),
                         Math.round(24f * density));
+                if (swipe.isCandidate() && swipe.sign() < 0 && MiStepStatusBar.tracksLegacyRightCorner()) {
+                    legacyRightCorner = true;
+                    entryContext = MiStepStatusBar.legacyRightCornerContext();
+                }
             }
         } else if (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_UP) {
-            if (!keepsEntry(size)) { reset(); return; }
+            if (!keepsEntry(size)) {
+                if (swipe.isCandidate()) MiStepInputTrace.cornerDecision("entry-context-changed");
+                reset();
+                return;
+            }
             float density = context.getResources().getDisplayMetrics().density;
             boolean bottomCandidate = bottomSwipe.active();
             boolean acceptedSwipe = admittedEntryGesture == WorkspaceOptions.BOTTOM_CENTER_OUTWARD
@@ -159,7 +246,9 @@ public final class HotZoneGesture {
                             e.getEventTime(), size.x, size.y, rotation,
                             Math.round(58f * density), Math.round(24f * density))
                     : swipe.move(e.getPointerId(0), e.getPointerCount(), e.getRawX(), e.getRawY(),
-                            e.getEventTime(), size.x, size.y, rotation);
+                            e.getEventTime(), size.x, size.y, rotation,
+                            !legacyRightCorner || MiStepStatusBar.cornerPanelsClosed()
+                                    && (!legacyPanelRouting || legacyPanelConsumed));
             // The native bottom monitor can cancel us after about 5dp. Claim clear
             // horizontal intent first; retain the full 58dp threshold for opening.
             if (admittedEntryGesture == WorkspaceOptions.BOTTOM_CENTER_OUTWARD && !bottomPilfered
@@ -176,8 +265,14 @@ public final class HotZoneGesture {
             if (acceptedSwipe) {
                 if (!MiStepEntryGuard.canOpen(context)) { reset(); return; }
                 if (!bottomPilfered && !pilferPointers()) { reset(); return; }
+                if (admittedEntryGesture == WorkspaceOptions.STATUS_BAR_INWARD)
+                    MiStepInputTrace.cornerDecision("claimed");
                 long accepted = generation;
                 long acceptedDown = bottomDownTime;
+                long acceptedPanelContext = legacyRightCorner ? MiStepStatusBar.cornerGestureContext() : 0;
+                final long delayMs = legacyRightCorner
+                        && admittedEntryGesture == WorkspaceOptions.STATUS_BAR_INWARD
+                        && legacyPanelRouting && legacyPanelConsumed ? 0L : 65L;
                 MAIN.postDelayed(() -> {
                     if (enabled && generation == accepted) {
                         if (admittedEntryGesture == WorkspaceOptions.BOTTOM_CENTER_OUTWARD
@@ -187,7 +282,13 @@ public final class HotZoneGesture {
                         wm.getDefaultDisplay().getRealSize(current);
                         if (current.x != size.x || current.y != size.y
                                 || wm.getDefaultDisplay().getRotation() != rotation
-                                || !keepsEntry(current)) { reset(); return; }
+                                || !keepsEntry(current) || (legacyRightCorner
+                                && !MiStepStatusBar.keepsCornerGesture(acceptedPanelContext))) {
+                            if (admittedEntryGesture == WorkspaceOptions.STATUS_BAR_INWARD)
+                                MiStepInputTrace.cornerDecision("delay-context-changed");
+                            reset();
+                            return;
+                        }
                         generation++;
                         // 主区域跟随水平滑动方向：向右在右，向左在左。
                         boolean mainRight = admittedEntryGesture == WorkspaceOptions.BOTTOM_CENTER_OUTWARD
@@ -199,7 +300,7 @@ public final class HotZoneGesture {
                                 + " -> main=" + (mainRight ? "right" : "left") + " -> open");
                         trigger.run();
                     }
-                }, 65L);
+                }, delayMs);
                 log("entry swipe mode=" + admittedEntryGesture + " accepted; pilfered once");
             }
             // A batched stream may deliver its final threshold-crossing position only on UP.
@@ -266,6 +367,9 @@ public final class HotZoneGesture {
 
     private boolean keepsEntry(Point size) {
         if (effectiveEntryGesture() != admittedEntryGesture) return false;
+        // MIUI 14 tracks right-corner touches in its panel until UP. Keep validating the
+        // original swipe, but never claim it while a panel is visible.
+        if (legacyRightCorner) return MiStepStatusBar.keepsLegacyRightCorner(entryContext);
         return admittedEntryGesture == WorkspaceOptions.BOTTOM_CENTER_OUTWARD
                 ? allowsEntry(size, admittedEntryGesture)
                 : MiStepStatusBar.keepsCornerGesture(entryContext);
@@ -325,8 +429,7 @@ public final class HotZoneGesture {
 
     private boolean pilferPointers() {
         try {
-            Object platform = XposedHelpers.getObjectField(monitor, "mInputMonitor");
-            XposedHelpers.callMethod(platform, "pilferPointers");
+            XposedHelpers.callMethod(platformMonitor, "pilferPointers");
             return true;
         } catch (Throwable error) {
             log("pilfer failed; no trigger: " + error);
@@ -336,6 +439,8 @@ public final class HotZoneGesture {
 
     private void reset() {
         generation++;
+        legacyRightCorner = false;
+        legacyPanelConsumed = false;
         swipe.reset();
         bottomSwipe.reset();
         bottomPilfered = false;
@@ -355,16 +460,17 @@ public final class HotZoneGesture {
     }
     private void dispose() {
         enabled = false;
-        reset();
+        try { reset(); }
+        catch (Throwable e) { log("gesture reset before dispose: " + e); }
         if (receiver != null) {
             try { XposedHelpers.callMethod(receiver, "dispose"); }
             catch (Throwable e) { log("receiver dispose: " + e); }
             finally { receiver = null; }
         }
-        if (monitor != null) {
-            try { XposedHelpers.callMethod(monitor, "dispose"); }
+        if (platformMonitor != null) {
+            try { XposedHelpers.callMethod(platformMonitor, "dispose"); }
             catch (Throwable e) { log("monitor dispose: " + e); }
-            finally { monitor = null; }
+            finally { platformMonitor = null; }
         }
     }
     private void restoreBatching() {

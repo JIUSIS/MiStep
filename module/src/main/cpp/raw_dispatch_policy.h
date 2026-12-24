@@ -29,6 +29,22 @@ struct TopInput {
     float offset_y = 0;
 };
 
+struct EventLayout {
+    size_t source_offset;
+    size_t display_offset;
+    bool has_target_uid;
+};
+
+// OS1 的 MotionEntry 少 8 字节，DispatchEntry +0x84 是动作码。
+inline constexpr EventLayout kApi34Layout{0x30, 0x34, false};
+inline constexpr EventLayout kApi35Layout{0x38, 0x3c, true};
+
+inline const EventLayout* event_layout(int api_level) {
+    if (api_level == 34) return &kApi34Layout;
+    if (api_level >= 35) return &kApi35Layout;
+    return nullptr;
+}
+
 template <typename T> inline T read(const void* address, size_t offset) {
     T value;
     std::memcpy(&value, static_cast<const uint8_t*>(address) + offset, sizeof(T));
@@ -102,37 +118,41 @@ inline bool corrected_raw(const Zoom& zoom, const Transform& local,
 
 using Publish = int (*)(void*, void*, void*);
 
+inline bool eligible_motion_entry(const void* entry, const EventLayout& layout) {
+    if (entry == nullptr) return false;
+    const auto* event = read<const void*>(entry, 0x8);
+    return event != nullptr && read<int32_t>(event, 0xc) == 3
+            && (read<uint32_t>(event, layout.source_offset) & 2) != 0
+            && read<int32_t>(event, layout.display_offset) == 0
+            && (read<uint32_t>(entry, 0x18) & 8) == 0
+            && read<float>(entry, 0x6c) == 1.f;
+}
+
 // The original function signs and publishes this same temporary raw matrix.
 // Restore it even on a failed/retried publish; never touch the local matrix/samples.
+// 已知指纹与动态符号命中的发布函数共用这里：结构自检不符（事件为空/非触摸/非主显示/
+// 全局缩放非 1/矩阵非等比）时原样透传，绝不改写或崩溃。
 inline int publish(Publish original, void* dispatcher, void* connection, void* entry,
-        const Zoom& zoom, bool* remapped = nullptr, const TopInput& top = {},
-        bool top_uid_layout = false, bool* top_remapped = nullptr) {
+        const Zoom& zoom, const EventLayout& layout, bool* remapped = nullptr,
+        const TopInput& top = {}, bool* top_remapped = nullptr) {
     if (remapped) *remapped = false;
     if (top_remapped) *top_remapped = false;
-    if (zoom.scale > 0 && zoom.scale < 1 && entry != nullptr) {
-        const void* event = read<const void*>(entry, 0x8);
-        if (event != nullptr && read<int32_t>(event, 0xc) == 3
-                && (read<uint32_t>(event, 0x38) & 2) != 0
-                && read<int32_t>(event, 0x3c) == 0
-                && (read<uint32_t>(entry, 0x18) & 8) == 0
-                && read<float>(entry, 0x6c) == 1.f) {
-            const Transform local = read<Transform>(entry, 0x1c);
-            const Transform raw = read<Transform>(entry, 0x44);
-            Transform corrected;
-            // targetUid +0x84 is verified on both exact-hash gated ROM profiles.
-            // A dialog has a moving local origin, so preserve raw's absolute origin.
-            const bool upper = top_uid_layout && top.uid >= 10000
-                    && read<int32_t>(entry, 0x84) == top.uid
-                    && corrected_raw({top.scale, top.offset_y, top.offset_x}, local, raw, corrected);
-            if (upper || corrected_raw(zoom, local, raw, corrected)) {
-                auto* target = static_cast<uint8_t*>(entry) + 0x44;
-                std::memcpy(target, &corrected, sizeof(corrected));
-                const int result = original(dispatcher, connection, entry);
-                std::memcpy(target, &raw, sizeof(raw));
-                if (remapped) *remapped = true;
-                if (top_remapped) *top_remapped = upper;
-                return result;
-            }
+    if (zoom.scale > 0 && zoom.scale < 1 && eligible_motion_entry(entry, layout)) {
+        const Transform local = read<Transform>(entry, 0x1c);
+        const Transform raw = read<Transform>(entry, 0x44);
+        Transform corrected;
+        // 只在支持 targetUid 的布局中读 +0x84。弹窗仍保留 raw 的绝对原点。
+        const bool upper = layout.has_target_uid && top.uid >= 10000
+                && read<int32_t>(entry, 0x84) == top.uid
+                && corrected_raw({top.scale, top.offset_y, top.offset_x}, local, raw, corrected);
+        if (upper || corrected_raw(zoom, local, raw, corrected)) {
+            auto* target = static_cast<uint8_t*>(entry) + 0x44;
+            std::memcpy(target, &corrected, sizeof(corrected));
+            const int result = original(dispatcher, connection, entry);
+            std::memcpy(target, &raw, sizeof(raw));
+            if (remapped) *remapped = true;
+            if (top_remapped) *top_remapped = upper;
+            return result;
         }
     }
     return original(dispatcher, connection, entry);

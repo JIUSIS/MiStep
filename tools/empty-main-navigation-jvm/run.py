@@ -34,10 +34,13 @@ public class XC_MethodHook {public static class MethodHookParam{public Object th
 'com/jiusis/mistep/MiStepHost.java':'''package com.jiusis.mistep;
 import android.os.*;import de.robv.android.xposed.XposedHelpers;import java.util.*;
 class MiStepHost {
+static void onNavigationTouch(Object e){}
  static MiStepHost sInstance;static final int ACTIVE=0,SUSPENDED=2;int scene=ACTIVE,suspends,resumes;
  long sceneEpoch=7;boolean retainedForLock,landscapeSuspended,screenOn=true,keyguardLocked,suspendRequested,transferBusy;
  Object promotion,topTransition,currentMain;Handler main=new Handler();
  final MiStepNavigationPolicy.EmptyMainGesture emptyMainGesture=new MiStepNavigationPolicy.EmptyMainGesture();
+final MiStepNavigationPolicy.GestureHold gestureHold=new MiStepNavigationPolicy.GestureHold();
+boolean mainTaskPresent(){return currentMain!=null;}
  public static class Info{public boolean isVisible=true,isFocused=true,home=true;}
  List<Object>roots=new ArrayList<>(List.of(new Info()));boolean ambiguous;
  Object findMainTask(){if(ambiguous)throw new IllegalStateException();return currentMain;}
@@ -59,24 +62,26 @@ public class EmptyMainRegression {
   var h=fresh();send("fs_gesture");SystemClock.now=600;send("homekey");
   check(q.shows==1&&h.suspends==0&&h.scene==MiStepHost.ACTIVE,"empty Home swipe requests native overview while retaining workspace");
   SystemClock.now=625;send("homekey");check(q.shows==1&&h.suspends==0,"native overview follow-up Home cannot exit workspace or request twice");
-  SystemClock.now=1400;send("homekey");check(q.shows==1&&h.suspends==1,"explicit later Home still exits after bounded overview window");
-  h=fresh();send("homekey");check(h.suspends==1&&q.shows==1,"explicit Home without fs gesture unchanged");
-  h=fresh();h.currentMain=new Object();send("fs_gesture");h.currentMain=null;send("homekey");check(h.suspends==1&&q.shows==1,"app-origin Home never mistaken for empty-origin gesture");
-  h=fresh();send("fs_gesture");h.currentMain=new Object();send("homekey");check(h.suspends==1&&q.shows==1,"new main app cancels empty gesture context");
-  h=fresh();send("fs_gesture");SystemClock.now=2101;send("homekey");check(h.suspends==1&&q.shows==1,"expired gesture cannot open overview");
-  h=fresh();send("fs_gesture");h.sceneEpoch++;send("homekey");check(h.suspends==1&&q.shows==1,"other workspace epoch rejects old gesture");
-  h=fresh();send("fs_gesture");send("recentapps");send("homekey");check(h.suspends==1&&q.shows==1,"native overview completion clears pending Home conversion");
+  SystemClock.now=1400;send("homekey");check(q.shows==1&&h.suspends==0&&h.scene==MiStepHost.ACTIVE,"later Home keeps workspace active without requesting overview twice");
+  h=fresh();send("homekey");check(h.suspends==0&&h.scene==MiStepHost.ACTIVE&&q.shows==1,"direct Home without fs_gesture keeps workspace active on OS2/3/4");
+  h=fresh();h.currentMain=new Object();send("fs_gesture");h.currentMain=null;send("homekey");check(h.suspends==0&&h.scene==MiStepHost.ACTIVE&&q.shows==1,"app-origin Home keeps workspace active and never opens empty-origin overview");
+  h=fresh();send("fs_gesture");h.currentMain=new Object();send("homekey");check(h.suspends==0&&h.scene==MiStepHost.ACTIVE&&q.shows==1,"follow-up homekey with a main app keeps the workspace");
+  SystemClock.now=2400;send("homekey");check(h.suspends==0&&h.scene==MiStepHost.ACTIVE,"later Home with a main app still keeps the workspace active");
+  h=fresh();send("gestureNav");SystemClock.now=400;send("homekey");check(q.shows==2&&h.suspends==0&&h.scene==MiStepHost.ACTIVE,"gestureNav empty Home swipe opens native overview and retains workspace");
+  h=fresh();send("fs_gesture");SystemClock.now=2101;send("homekey");check(h.suspends==0&&h.scene==MiStepHost.ACTIVE&&q.shows==2,"expired gesture cannot open overview and keeps workspace active");
+  h=fresh();send("fs_gesture");h.sceneEpoch++;send("homekey");check(h.suspends==0&&h.scene==MiStepHost.ACTIVE&&q.shows==2,"other workspace epoch rejects old gesture without exiting");
+  h=fresh();send("fs_gesture");send("recentapps");send("homekey");check(h.suspends==0&&h.scene==MiStepHost.ACTIVE&&q.shows==2,"native overview completion clears pending Home conversion without exiting");
   for(int gate=0;gate<10;gate++){
    h=fresh();var i=(MiStepHost.Info)h.roots.get(0);
    if(gate==0)h.screenOn=false;if(gate==1)h.keyguardLocked=true;if(gate==2)h.suspendRequested=true;
    if(gate==3)h.promotion=new Object();if(gate==4)h.transferBusy=true;if(gate==5)h.topTransition=new Object();
    if(gate==6)i.isVisible=false;if(gate==7)i.isFocused=false;if(gate==8)i.home=false;if(gate==9)h.ambiguous=true;
-   send("fs_gesture");send("homekey");check(q.shows==1,"unsafe/uncertain main context retains native policy "+gate);
+   send("fs_gesture");send("homekey");check(q.shows==2&&h.suspends==0,"unsafe/uncertain main context never opens overview or exits "+gate);
   }
   h=fresh();h.landscapeSuspended=true;h.scene=MiStepHost.SUSPENDED;send("homekey");check(h.resumes==1,"existing native landscape Home restore retained");
-  h=fresh();h.retainedForLock=true;send("fs_gesture");send("homekey");check(h.suspends==0&&q.shows==1,"lock-retained workspace untouched");
-  h=fresh();q.fail=true;send("fs_gesture");send("homekey");check(h.suspends==0&&q.shows==1,"failed overview does not falsely exit empty workspace");q.fail=false;
-  h=fresh();send("fs_gesture");SystemClock.now=99;send("homekey");check(h.suspends==1&&q.shows==1,"negative clock delta rejects stale gesture");
+  h=fresh();h.retainedForLock=true;send("fs_gesture");send("homekey");check(h.suspends==0&&q.shows==2,"lock-retained workspace untouched");
+  h=fresh();q.fail=true;send("fs_gesture");send("homekey");check(h.suspends==0&&q.shows==2,"failed overview does not falsely exit empty workspace");q.fail=false;
+  h=fresh();send("fs_gesture");SystemClock.now=99;send("homekey");check(h.suspends==0&&h.scene==MiStepHost.ACTIVE&&q.shows==2,"negative clock delta rejects stale gesture without exiting");
   System.out.println("actual empty-main navigation/overview checks="+checks+" passed");
  }
 }'''

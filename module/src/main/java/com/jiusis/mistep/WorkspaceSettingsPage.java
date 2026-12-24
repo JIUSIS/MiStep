@@ -43,13 +43,13 @@ import java.util.concurrent.Executors;
 /** Settings use the installed system Settings resources and layout proportions. */
 final class WorkspaceSettingsPage extends FrameLayout {
     private static final int HOME = 0, CONTROL = 1, HEADER = 2, SWAP = 3, LOGS = 4, GESTURE = 5,
-            ABOUT = 6, DONATE = 7, DONOR_THANKS = 8;
+            ABOUT = 6, DONATE = 7, DONOR_THANKS = 8, SHARE_ACTIONS = 9, LAUNCHER_ACTION = 10;
     private static final long DONOR_REFRESH_MS = 30_000;
     private static final int BLUE = HyperOsStyle.CONTROL_ACCENT;
     private final SettingsActivity activity;
     private final boolean dark;
     private final int primary, secondary, surface;
-    private final int[] scrollPositions = new int[DONOR_THANKS + 1];
+    private final int[] scrollPositions = new int[LAUNCHER_ACTION + 1];
     private final SharedPreferences aboutPreferences;
     private final DonorFeed donorFeed;
     private final ExecutorService donorWorker = Executors.newSingleThreadExecutor();
@@ -63,9 +63,7 @@ final class WorkspaceSettingsPage extends FrameLayout {
     private boolean donationTemporarilyHidden;
     private Dialog donationDialog;
     private final RuntimeLogController runtimeLogs;
-    private TextView logStatus, logPreview;
-    private View refreshLogs, exportLogs;
-    private TextView recordLogs;
+    private TextView logStatus, logPreview, captureLogs, discardLogs;
     private final RadioButton[] choices = new RadioButton[2];
     private final boolean[] nativeChoices = new boolean[2];
     private final android.database.ContentObserver gestureObserver =
@@ -99,7 +97,7 @@ final class WorkspaceSettingsPage extends FrameLayout {
                 System.arraycopy(saved, 0, scrollPositions, 0, Math.min(saved.length, scrollPositions.length));
         }
         int restored = state == null ? HOME : state.getInt("settings_page", HOME);
-        show(restored >= HOME && restored <= DONOR_THANKS ? restored : HOME, false);
+        show(restored >= HOME && restored <= LAUNCHER_ACTION ? restored : HOME, false);
     }
 
     void save(Bundle state) {
@@ -130,6 +128,7 @@ final class WorkspaceSettingsPage extends FrameLayout {
         }
         if (scroll != null) scrollPositions[screen] = scroll.getScrollY();
         screen = next;
+        runtimeLogs.setVisible(next == LOGS);
         removeAllViews();
         scroll = new ScrollView(activity);
         scroll.setFillViewport(true);
@@ -146,13 +145,17 @@ final class WorkspaceSettingsPage extends FrameLayout {
         addView(scroll, new FrameLayout.LayoutParams(-1, -1));
         String title = next == CONTROL ? "控制中心按钮" : next == HEADER ? "标题栏按钮"
                 : next == SWAP ? "主副交换逻辑" : next == LOGS ? "运行日志"
-                : next == GESTURE ? "唤出手势" : next == ABOUT ? "关于 MiStep"
+                : next == GESTURE ? "唤出手势" : next == SHARE_ACTIONS ? "分享栏动作"
+                : next == LAUNCHER_ACTION ? "点击桌面图标"
+                : next == ABOUT ? "关于 MiStep"
                 : next == DONATE ? "支持 MiStep" : next == DONOR_THANKS ? "捐赠致谢" : "Mi Step";
         activity.setPageTitle(title);
         if (next == HOME) home();
         else if (next == LOGS) logs();
         else if (next == SWAP) swap();
         else if (next == GESTURE) gesture();
+        else if (next == SHARE_ACTIONS) shareActions();
+        else if (next == LAUNCHER_ACTION) launcherAction();
         else if (next == ABOUT) about();
         else if (next == DONATE) donate();
         else if (next == DONOR_THANKS) donorThanks();
@@ -176,6 +179,57 @@ final class WorkspaceSettingsPage extends FrameLayout {
         menu(appearance, "标题栏按钮", visibleCount(options, WorkspaceOptions.HEADER_IDS, 0)
                 + " 项已显示", () -> show(HEADER, true));
         add(appearance, 0, 12);
+        // 入口分组：桌面图标开关与点击行为、系统设置首页注入开关，以及状态栏磁贴说明。
+        section("入口");
+        LinearLayout entry = card();
+        boolean launcherEnabled = LauncherIconState.isEnabled(activity);
+        LinearLayout iconRow = row();
+        TextView iconLabel = text("桌面图标", 17, primary);
+        iconLabel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        iconRow.addView(iconLabel, new LinearLayout.LayoutParams(0, -2, 1));
+        Switch launcherIcon = settingsSwitch("桌面图标", launcherEnabled);
+        iconRow.addView(launcherIcon, new LinearLayout.LayoutParams(-2, -2));
+        launcherIcon.setOnCheckedChangeListener((button, checked) -> {
+            if (LauncherIconState.isEnabled(activity) == checked) return;
+            if (!LauncherIconState.setEnabled(activity, checked)) {
+                button.setChecked(!checked);
+                Toast.makeText(activity, "未能更新桌面图标，请重试", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            show(HOME, false);
+        });
+        iconRow.setOnClickListener(v -> launcherIcon.toggle());
+        entry.addView(iconRow);
+        divider(entry);
+        LinearLayout tapRow = menu(entry, "点击桌面图标",
+                WorkspaceOptions.launcherActionLabel(options.launcherAction), () -> {
+                    if (!LauncherIconState.isEnabled(activity)) {
+                        Toast.makeText(activity, "请先开启桌面图标", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    show(LAUNCHER_ACTION, true);
+                });
+        tapRow.setAlpha(launcherEnabled ? 1f : .45f);
+        divider(entry);
+        LinearLayout settingsEntryRow = row();
+        TextView settingsEntryLabel = text("系统设置首页注入", 17, primary);
+        settingsEntryLabel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        settingsEntryRow.addView(settingsEntryLabel, new LinearLayout.LayoutParams(0, -2, 1));
+        Switch settingsEntrySwitch = settingsSwitch("系统设置首页注入", options.showSettingsEntry);
+        settingsEntryRow.addView(settingsEntrySwitch, new LinearLayout.LayoutParams(-2, -2));
+        settingsEntrySwitch.setOnCheckedChangeListener((button, checked) -> {
+            WorkspaceOptions current = WorkspaceSettingsStore.read(activity);
+            if (current.showSettingsEntry == checked) return;
+            if (!persist(current.withShowSettingsEntry(checked))) button.setChecked(!checked);
+        });
+        settingsEntryRow.setOnClickListener(v -> settingsEntrySwitch.toggle());
+        entry.addView(settingsEntryRow);
+        TextView entryHint = text("关闭系统设置首页注入后，重新进入系统设置生效。"
+                + "可在控制中心添加「Mi Step」状态栏磁贴：单击切换工作区，长按打开设置；"
+                + "若隐藏全部入口，仍可通过长按磁贴、顶栏设置或 LSPosed 管理器进入。", 13, secondary);
+        entryHint.setPadding(dp(16), dp(2), dp(16), dp(10));
+        entry.addView(entryHint);
+        add(entry, 0, 12);
         section("交互");
         LinearLayout interaction = card();
         menu(interaction, "主副交换逻辑", WorkspaceOptions.modeLabel(options.swapMode), () -> show(SWAP, true));
@@ -211,10 +265,50 @@ final class WorkspaceSettingsPage extends FrameLayout {
         });
         sideRow.setOnClickListener(v -> scrollSideTasks.toggle());
         interaction.addView(sideRow);
+        divider(interaction);
+        LinearLayout quickSideRow = row();
+        TextView quickSideLabel = text("快捷栏优先在副窗打开", 17, primary);
+        quickSideLabel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        quickSideRow.addView(quickSideLabel, new LinearLayout.LayoutParams(0, -2, 1));
+        Switch quickAppOpenInSide = settingsSwitch("快捷栏优先在副窗打开", options.quickAppOpenInSide);
+        quickSideRow.addView(quickAppOpenInSide, new LinearLayout.LayoutParams(-2, -2));
+        quickAppOpenInSide.setOnCheckedChangeListener((button, checked) -> {
+            WorkspaceOptions current = WorkspaceSettingsStore.read(activity);
+            if (current.quickAppOpenInSide == checked) return;
+            if (!persist(current.withQuickAppOpenInSide(checked))) button.setChecked(!checked);
+        });
+        quickSideRow.setOnClickListener(v -> quickAppOpenInSide.toggle());
+        interaction.addView(quickSideRow);
+        TextView quickSideHint = text("主屏无应用时在主屏打开，主屏已有应用时自动打开到空副格；固定三格已满时自动回退主屏",
+                13, secondary);
+        quickSideHint.setPadding(dp(16), dp(2), dp(16), dp(6));
+        interaction.addView(quickSideHint);
+        divider(interaction);
+        LinearLayout dragRow = row();
+        TextView dragLabel = text("跨应用拖拽", 17, primary);
+        dragLabel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        dragRow.addView(dragLabel, new LinearLayout.LayoutParams(0, -2, 1));
+        Switch crossAppDrag = settingsSwitch("跨应用拖拽", options.crossAppDrag);
+        dragRow.addView(crossAppDrag, new LinearLayout.LayoutParams(-2, -2));
+        crossAppDrag.setOnCheckedChangeListener((button, checked) -> {
+            WorkspaceOptions current = WorkspaceSettingsStore.read(activity);
+            if (current.crossAppDrag == checked) return;
+            if (!persist(current.withCrossAppDrag(checked))) button.setChecked(!checked);
+        });
+        dragRow.setOnClickListener(v -> crossAppDrag.toggle());
+        interaction.addView(dragRow);
+        // 作用域说明：应用内单指提拖依赖目标应用被勾选进 MiStep 作用域。
+        TextView dragHint = text("支持双指大爆炸、跨应用拖放与内容面板。"
+                + "如需在微信、QQ 等应用内单指长按文字/图片直接提拖，"
+                + "请在 LSPosed 作用域中勾选对应应用并重启该应用。", 13, secondary);
+        dragHint.setPadding(dp(16), dp(2), dp(16), dp(6));
+        interaction.addView(dragHint);
+        divider(interaction);
+        menu(interaction, "分享栏动作管理", "内置动作开关与顺序", () -> show(SHARE_ACTIONS, true));
         add(interaction, 0, 12);
         section("诊断");
         LinearLayout diagnostics = card();
-        menu(diagnostics, "运行日志", "诊断信息与问题反馈", () -> show(LOGS, true));
+        menu(diagnostics, "运行日志", "一键抓取最近日志包", () -> show(LOGS, true));
         add(diagnostics, 0, 0);
         LinearLayout about = card();
         menu(about, "关于 MiStep", "项目与作者", () -> show(ABOUT, true));
@@ -546,7 +640,7 @@ final class WorkspaceSettingsPage extends FrameLayout {
     }
 
     private void logs() {
-        TextView note = text("先开始录制，再复现问题，返回后点结束并导出；最长60秒，支持锁屏复现。需要 Root 权限。诊断包含系统日志及窗口信息，分享前请检查。", 13, secondary);
+        TextView note = text("抓取米步及相关系统组件的近期日志与窗口状态。需要 Root 权限。日志包保存在本机，分享前请检查内容。", 13, secondary);
         note.setPadding(dp(16), 0, dp(16), 0);
         add(note, 0, 18);
         LinearLayout description = card();
@@ -564,17 +658,11 @@ final class WorkspaceSettingsPage extends FrameLayout {
             public void afterTextChanged(android.text.Editable text) {}
         });
         description.addView(input, new LinearLayout.LayoutParams(-1, -2)); add(description, 0, 18);
-        LinearLayout actions = new LinearLayout(activity);
-        refreshLogs = action("刷新诊断", false, runtimeLogs::refresh);
-        exportLogs = action("导出诊断包", true, runtimeLogs::export);
-        LinearLayout.LayoutParams refresh = new LinearLayout.LayoutParams(0, dp(50), 1);
-        refresh.rightMargin = dp(12);
-        actions.addView(refreshLogs, refresh);
-        actions.addView(exportLogs, new LinearLayout.LayoutParams(0, dp(50), 1));
-        add(actions, 0, 18);
-        recordLogs = action("开始录制问题（最长60秒）", false, runtimeLogs::record);
-        recordLogs.setMinimumHeight(dp(50));
-        add(recordLogs, 0, 14);
+        captureLogs = action("一键抓取日志包", true, runtimeLogs::runAction);
+        captureLogs.setMinimumHeight(dp(50));
+        add(captureLogs, 0, 18);
+        discardLogs = action("丢弃这次抓取", false, runtimeLogs::discard);
+        add(discardLogs, 0, 8);
         logStatus = text("", 13, secondary);
         logStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         logStatus.setPadding(dp(16), 0, dp(16), 0);
@@ -586,12 +674,16 @@ final class WorkspaceSettingsPage extends FrameLayout {
         logPreview.setPadding(dp(16), dp(16), dp(16), dp(16));
         preview.addView(logPreview, new LinearLayout.LayoutParams(-1, -2));
         add(preview, 0, 0);
-        runtimeLogs.open(); updateLogs();
+        // 进入页面只显示上次结果或说明，不触发任何 Root 采集。
+        updateLogs();
     }
 
     private TextView action(String label, boolean selected, Runnable run) {
-        TextView button = text(label, 16, selected ? 0xffffffff : primary);
-        button.setGravity(Gravity.CENTER);
+        TextView button = new CapsuleLabel(activity, 18f, 6f);
+        button.setText(label);
+        button.setTextSize(16);
+        button.setTextColor(selected ? 0xffffffff : primary);
+        button.setSingleLine(false);
         button.setTypeface(Typeface.create("sans-serif-medium", 0));
         button.setBackground(HyperOsStyle.controlButton(activity, selected, 18));
         button.setFocusable(true);
@@ -603,12 +695,13 @@ final class WorkspaceSettingsPage extends FrameLayout {
         if (screen != LOGS || logStatus == null) return;
         logStatus.setText(runtimeLogs.status());
         logPreview.setText(runtimeLogs.preview());
-        refreshLogs.setEnabled(!runtimeLogs.busy());
-        refreshLogs.setAlpha(runtimeLogs.busy() ? .45f : 1f);
-        exportLogs.setEnabled(runtimeLogs.canExport());
-        exportLogs.setAlpha(runtimeLogs.canExport() ? 1f : .45f);
-        recordLogs.setText(runtimeLogs.recording()?"结束录制并采集诊断":"开始录制问题（最长60秒）");
-        recordLogs.setEnabled(runtimeLogs.recording()||!runtimeLogs.busy()); recordLogs.setAlpha(runtimeLogs.recording()||!runtimeLogs.busy()?1f:.45f);
+        boolean busy = runtimeLogs.busy();
+        captureLogs.setText(runtimeLogs.actionLabel());
+        captureLogs.setEnabled(!busy);
+        captureLogs.setAlpha(busy ? .45f : 1f);
+        discardLogs.setVisibility(runtimeLogs.hasPending() ? VISIBLE : GONE);
+        discardLogs.setEnabled(!busy);
+        discardLogs.setAlpha(busy ? .45f : 1f);
     }
 
     private int visibleCount(WorkspaceOptions options, int[] ids, int from) {
@@ -811,6 +904,59 @@ final class WorkspaceSettingsPage extends FrameLayout {
         group.addView(row);
     }
 
+    /** 桌面图标点击行为单选子页：与唤出手势子页保持同款卡片与单选样式。 */
+    private void launcherAction() {
+        int selected = WorkspaceSettingsStore.read(activity).launcherAction;
+        section("点击桌面图标行为");
+        LinearLayout group = card();
+        launcherActionOption(group, WorkspaceOptions.LAUNCHER_OPEN_WORKSPACE,
+                "直接进入 MiStep", "点击桌面图标直接展开或收起 MiStep 工作区", selected);
+        divider(group);
+        launcherActionOption(group, WorkspaceOptions.LAUNCHER_OPEN_SETTINGS,
+                "进入 MiStep 设置", "点击桌面图标直接打开本设置页", selected);
+        add(group, 0, 10);
+        TextView note = text("长按桌面图标可直接选择「进入 Mi Step」或「Mi Step 设置」。", 13, secondary);
+        note.setPadding(dp(16), dp(2), dp(16), 0);
+        add(note, 0, 0);
+    }
+
+    private void launcherActionOption(LinearLayout group, int action, String label, String detail,
+            int selectedAction) {
+        LinearLayout row = row();
+        LinearLayout labels = new LinearLayout(activity);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        TextView title = text(label, 17, primary);
+        TextView description = text(detail, 13, secondary);
+        LinearLayout.LayoutParams descriptionParams = new LinearLayout.LayoutParams(-1, -2);
+        descriptionParams.topMargin = dp(5);
+        labels.addView(title);
+        labels.addView(description, descriptionParams);
+        row.addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
+        RadioButton radio = new RadioButton(activity);
+        radio.setChecked(selectedAction == action);
+        radio.setContentDescription(label + "，" + detail);
+        Drawable indicator = activity.settingsDrawable(
+                "miuix_appcompat_btn_radio_" + (dark ? "dark" : "light"));
+        if (indicator != null) {
+            radio.setButtonDrawable(indicator);
+            radio.setButtonTintList(null);
+        } else {
+            radio.setButtonTintList(ColorStateList.valueOf(selectedAction == action ? BLUE : secondary));
+        }
+        row.addView(radio, new LinearLayout.LayoutParams(-2, -2));
+        Runnable select = () -> {
+            WorkspaceOptions current = WorkspaceSettingsStore.read(activity);
+            if (!persist(current.withLauncherAction(action))) {
+                show(LAUNCHER_ACTION, false);
+                return;
+            }
+            show(LAUNCHER_ACTION, false);
+        };
+        row.setOnClickListener(v -> select.run());
+        radio.setOnClickListener(v -> select.run());
+        group.addView(row);
+    }
+
     @Override protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         try {
@@ -850,6 +996,64 @@ final class WorkspaceSettingsPage extends FrameLayout {
         row.setBackground(new RippleDrawable(ColorStateList.valueOf(dark ? 0x18ffffff : 0x0b000000),
                 null, shape(0xffffffff, 0)));
         return row;
+    }
+
+    /** 分享栏内置动作：开关即时生效，顺序决定拖拽时的展示次序。 */
+    private void shareActions() {
+        TextView note = text("拖拽时分享栏先显示这里启用的内置动作，再显示已安装应用。"
+                + "已发现的应用按最近使用排序；暂存动作只在本机保存，不上传任何内容。", 13, secondary);
+        note.setPadding(dp(16), 0, dp(16), 0);
+        add(note, 0, 18);
+        LinearLayout group = card();
+        java.util.List<MiStepShareActions.Id> order = MiStepShareActionSettings.order(activity);
+        for (int i = 0; i < order.size(); i++) {
+            MiStepShareActions.Id id = order.get(i);
+            if (i > 0) divider(group);
+            LinearLayout row = row();
+            LinearLayout labels = new LinearLayout(activity);
+            labels.setOrientation(LinearLayout.VERTICAL);
+            labels.addView(text(MiStepShareActions.label(id), 17, primary));
+            TextView detail = text(shareActionDetail(id), 13, secondary);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+            lp.topMargin = dp(3);
+            labels.addView(detail, lp);
+            row.addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
+            TextView up = text("上移", 13, secondary);
+            up.setPadding(dp(8), dp(6), dp(8), dp(6));
+            final int index = i;
+            up.setAlpha(index == 0 ? .4f : 1f);
+            up.setOnClickListener(v -> {
+                if (MiStepShareActionSettings.move(activity, id, -1)) show(SHARE_ACTIONS, false);
+            });
+            row.addView(up);
+            TextView down = text("下移", 13, secondary);
+            down.setPadding(dp(8), dp(6), dp(8), dp(6));
+            down.setAlpha(index == order.size() - 1 ? .4f : 1f);
+            down.setOnClickListener(v -> {
+                if (MiStepShareActionSettings.move(activity, id, 1)) show(SHARE_ACTIONS, false);
+            });
+            row.addView(down);
+            Switch toggle = settingsSwitch(MiStepShareActions.label(id),
+                    MiStepShareActionSettings.isEnabled(activity, id));
+            toggle.setOnCheckedChangeListener((button, checked) -> {
+                MiStepShareActionSettings.setEnabled(activity, id, checked);
+            });
+            row.addView(toggle, new LinearLayout.LayoutParams(-2, -2));
+            row.setOnClickListener(v -> toggle.toggle());
+            group.addView(row);
+        }
+        add(group, 0, 10);
+    }
+
+    private String shareActionDetail(MiStepShareActions.Id id) {
+        return switch (id) {
+            case RECOGNIZE -> "图片：分享栏第一格，落点直接识字";
+            case SHELF -> "所有类型：收入内容面板暂存架";
+            case SEARCH -> "纯文本：系统搜索，无匹配时用默认浏览器";
+            case TRANSLATE -> "纯文本：系统翻译，无匹配时用默认浏览器";
+            case MAP -> "纯文本：用地图应用按地址查询";
+            case EDIT_IMAGE -> "单张图片：用本机图片编辑器打开";
+        };
     }
 
     private LinearLayout menu(LinearLayout group, String title, String summary, Runnable action) {

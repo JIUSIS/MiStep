@@ -12,9 +12,15 @@ final class RuntimeDiagnosticEvents {
     private static final ScheduledExecutorService IO=Executors.newSingleThreadScheduledExecutor(r->{Thread t=new Thread(r,"MiStep-diagnostic-events");t.setDaemon(true);return t;});
     private static final StringBuilder events=new StringBuilder();
     private static String marker="",boot="UNKNOWN",role="",request="NONE";
+    private static String rawProfile="", rawReady="UNKNOWN";
     private static File directory;
     private static boolean pending,initialized;
     static synchronized void loaded(String text) { if(text.startsWith("=== attached to ")){marker=text;flushSoon();} }
+    static synchronized void rawInput(String profile, String ready) {
+        if (profile != null) rawProfile = profile;
+        rawReady = ready;
+        flushSoon();
+    }
     static synchronized void initialize(Context context,boolean server) {
         if(initialized)return;initialized=true;role=server?"system_server":"com.android.systemui";
         directory=server?new File("/data/system/mistep-diagnostics"):new File(context.createDeviceProtectedStorageContext().getFilesDir(),"mistep-diagnostics");
@@ -45,12 +51,18 @@ final class RuntimeDiagnosticEvents {
     }
     static void fromHostLog(String text) {
         loaded(text);String low=text.toLowerCase(java.util.Locale.ROOT);
-        if(low.contains("zoom")||low.contains("lock")||low.contains("retain")||low.contains("restor")||low.contains("failed")||low.contains("unavailable")||low.contains("refused")||low.contains("timeout")||low.contains("back "))event(text);
+        if(low.contains("zoom")||low.contains("lock")||low.contains("retain")||low.contains("restor")||low.contains("failed")||low.contains("unavailable")||low.contains("refused")||low.contains("timeout")||low.contains("back ")||low.contains("adopt"))event(text);
     }
     private static synchronized void flushSoon() { if(pending||directory==null)return;pending=true;IO.schedule(RuntimeDiagnosticEvents::flush,500,TimeUnit.MILLISECONDS); }
     private static void flush() {
         File dir;String identity,body;
-        synchronized(RuntimeDiagnosticEvents.class){pending=false;dir=directory;identity="role="+role+"\npid="+android.os.Process.myPid()+"\nuid="+android.os.Process.myUid()+"\nbootId="+boot+"\n"+marker+"\n";body=events.toString();}
+        synchronized(RuntimeDiagnosticEvents.class){
+            pending=false;dir=directory;
+            identity="role="+role+"\npid="+android.os.Process.myPid()+"\nuid="+android.os.Process.myUid()
+                    +"\nbootId="+boot+"\n"+marker+"\n";
+            if ("system_server".equals(role)) identity += "rawProfile="+rawProfile+"\nrawReady="+rawReady+"\n";
+            body=events.toString();
+        }
         if(dir==null)return;
         try{if(!dir.isDirectory()&&!dir.mkdirs())return;write(dir,"loaded.txt",identity);write(dir,"events.txt",identity+"BOUNDED_RECENT_EVENTS maxChars=65536; earlier events may be overwritten\n"+body);}catch(Exception ignored){}
     }

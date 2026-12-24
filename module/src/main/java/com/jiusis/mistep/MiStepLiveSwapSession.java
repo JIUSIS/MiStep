@@ -119,6 +119,7 @@ final class MiStepLiveSwapSession {
     }
 
     State state() { return state; }
+    boolean submitted() { return token != null; }
 
     /** Shell main only. Accepted pending work is reversed before its temporary owner is released. */
     void cancel() {
@@ -134,35 +135,45 @@ final class MiStepLiveSwapSession {
             scene.requestWaitingCancel();
             backend.await(scene::waitingCancelReady, 1500L, ready -> {
                 try {
-                if (!ready) {
-                    state = State.FAILED;
-                    complete(new IllegalStateException("original task roles not confirmed after pending cancellation"));
-                    return;
-                }
-                cancelReady = true;
-                if (consumedWhileCancelling) {
-                    onConsumed(token, true, null);
-                } else if (state == State.RUNNING) {
-                    finish(true, new IllegalStateException("pending live swap cancelled"));
-                } else if (state == State.WAITING) {
-                    if (backend.canAbortWaiting(token)) {
+                    if (state != State.WAITING && state != State.RUNNING) return;
+                    if (!ready) {
+                        failWaitingCancellation(new IllegalStateException(
+                                "original task roles not confirmed after pending cancellation"));
+                        return;
+                    }
+                    cancelReady = true;
+                    if (consumedWhileCancelling) {
+                        onConsumed(token, true, null);
+                    } else if (state == State.RUNNING) {
+                        finish(true, new IllegalStateException("pending live swap cancelled"));
+                    } else if (backend.canAbortWaiting(token)) {
                         backend.abortWaiting(token);
                         // A removed/unknown Shell pending may have no handler notification.
                         if (state == State.WAITING) onConsumed(token, true, null);
                     } else {
-                        // OS2 cannot abort a request before Ready. Keep our handler
-                        // until it receives Ready and finishes the confirmed inverse.
+                        // OS2 cannot abort a request before Ready.
                         backend.await(() -> state != State.WAITING, 1500L, delivered -> {
-                            if (!delivered && state == State.WAITING) {
-                                state = State.FAILED;
-                                complete(new IllegalStateException("native cancellation Ready not delivered"));
-                            }
+                            if (!delivered && state == State.WAITING)
+                                failWaitingCancellation(new IllegalStateException(
+                                        "native cancellation Ready not delivered"));
                         });
                     }
-                }
-                } catch (Throwable error) { state = State.FAILED; complete(error); }
+                } catch (Throwable error) { failWaitingCancellation(error); }
             });
-        } catch (Throwable error) { state = State.FAILED; complete(error); }
+        } catch (Throwable error) { failWaitingCancellation(error); }
+    }
+
+    private void failWaitingCancellation(Throwable error) {
+        if (state != State.WAITING && state != State.RUNNING) return;
+        state = State.FAILED;
+        if (finishCallback == null || consumedWhileCancelling) complete(error);
+        else releaseCancelledReady(error);
+    }
+
+    private void releaseCancelledReady(Throwable error) {
+        // 反向角色未获确认，只归还已认领的 Shell 转场，不改写任务层或 WCT。
+        finishCalled = true;
+        deliverFinish(null, error);
     }
 
     /** The supplied WCT must contain both task role changes; old startRootTask is never called here. */
@@ -188,16 +199,15 @@ final class MiStepLiveSwapSession {
 
     private boolean onStart(Object t, Object info, Object start, Object finish, Finish cb) {
         backend.assertShellThread();
-        if (state == State.FAILED && cancellingWaiting && token != null && token.equals(t)
+        if (state == State.FAILED && cancellingWaiting && !finishCalled && !consumedWhileCancelling
+                && token != null && token.equals(t)
                 && start != null && finish != null && cb != null) {
-            // A late Ready after cancellation timeout still belongs to our original WCT.
-            // Retire its Shell lifecycle once; do not launch a competing default animator.
-            state = State.RUNNING;
             finishTransaction = finish; finishCallback = cb;
-            finish(true, new IllegalStateException("late ready after unconfirmed cancellation"));
+            releaseCancelledReady(new IllegalStateException("late ready after cancellation timeout"));
             return true;
         }
-        if (state != State.WAITING || token == null || !token.equals(t)) return false;
+        if (state != State.WAITING || consumedWhileCancelling || token == null || !token.equals(t))
+            return false;
         if (start == null || finish == null || cb == null) {
             state = State.DECLINED;
             complete(new IllegalStateException("incomplete native transition callback"));
@@ -227,10 +237,18 @@ final class MiStepLiveSwapSession {
                 backend.parent(start, ready.surfaces[i], ready.parent, ready.layers[i]);
             paint(start, 0);
             backend.apply(start);
+            // beta55：借出层写入保护 —— 在 start 的原子父级/首帧已提交、启动动画器之前 arm。
+            int[] guardLayers = new int[ready.surfaces.length];
+            for (int i = 0; i < ready.surfaces.length; i++)
+                guardLayers[i] = MiStepLiveSwapGuard.getLayerId(ready.surfaces[i]);
+            MiStepLiveSwapGuard.arm(this, guardLayers);
             Animation created = backend.animate(duration, this::onFrame, () -> finish(false, null));
             if (state == State.RUNNING) animation = created;
             else if (created != null) created.cancel();
-        } catch (Throwable error) { finish(true, error); }
+        } catch (Throwable error) {
+            MiStepLiveSwapGuard.disarm(this);
+            finish(true, error);
+        }
         return true;
     }
 
@@ -247,9 +265,13 @@ final class MiStepLiveSwapSession {
         if (state != State.RUNNING) return;
         Object tx = null;
         try {
-            tx = backend.newTransaction();
-            paint(tx, fraction);
-            backend.apply(tx);
+            final Object frameTx = backend.newTransaction();
+            tx = frameTx;
+            // beta55：自身动画帧在 runOwn 深度计数内，所有 Transaction 写无碍通过。
+            MiStepLiveSwapGuard.runOwn(() -> {
+                paint(frameTx, fraction);
+                backend.apply(frameTx);
+            });
         } catch (Throwable error) { finish(true, error); }
         finally { if (tx != null) backend.close(tx); }
     }
@@ -270,21 +292,35 @@ final class MiStepLiveSwapSession {
     }
 
     private void finishNow(boolean failed, Throwable error) {
+        MiStepLiveSwapGuard.disarm(this);
         if (state != State.SETTLING) return;
         state = failed ? State.FAILED : State.FINISHED;
         try { scene.finish(finishTransaction, failed); }
         catch (Throwable recoveryError) { state = State.FAILED; if (error == null) error = recoveryError; }
-        final Throwable settledError = error;
-        try {
-            completeAfterCommit(finishTransaction, settledError);
-            if (finishCallback != null) finishCallback.finish(scene.finishWindowTransaction());
-        } catch (Throwable callbackError) {
+        Object wct = null;
+        try { wct = scene.finishWindowTransaction(); }
+        catch (Throwable recoveryError) {
             state = State.FAILED;
-            complete(error == null ? callbackError : error);
+            if (error == null) error = recoveryError;
+        }
+        deliverFinish(wct, error);
+    }
+
+    private void deliverFinish(Object wct, Throwable error) {
+        Throwable failure = null;
+        try { if (!completeCalled) completeAfterCommit(finishTransaction, error); }
+        catch (Throwable commitError) { failure = commitError; }
+        try {
+            if (finishCallback != null) finishCallback.finish(wct);
+        } catch (Throwable callbackError) { failure = callbackError; }
+        if (failure != null) {
+            state = State.FAILED;
+            complete(error == null ? failure : error);
         }
     }
 
     private void onConsumed(Object t, boolean aborted, Object transaction) {
+        MiStepLiveSwapGuard.disarm(this);
         backend.assertShellThread();
         if (token == null || !token.equals(t) || state == State.CONSUMED
                 || state == State.FINISHED || state == State.FAILED) return;
@@ -310,6 +346,7 @@ final class MiStepLiveSwapSession {
     }
 
     private void complete(Throwable error) {
+        MiStepLiveSwapGuard.disarm(this);
         if (completeCalled) return;
         completeCalled = true;
         scene.complete(state, error);
@@ -349,7 +386,7 @@ final class MiStepLiveSwapSession {
                         int shift = args.length == 6 ? 1 : 0;
                         Object callback = args[4 + shift];
                         return handler.start(args[0], args[1], args[2 + shift], args[3 + shift],
-                                finalWct -> XposedHelpers.callMethod(callback, "onTransitionFinished", finalWct));
+                                finalWct -> ShellCompat.finishTransition(callback, finalWct));
                     }
                     if (name.equals("onTransitionConsumed")) {
                         handler.consumed(args[0], Boolean.TRUE.equals(args[1]), args[2]);
@@ -399,9 +436,7 @@ final class MiStepLiveSwapSession {
         @Override public void close(Object tx) { XposedHelpers.callMethod(tx, "close"); }
         void execute(Runnable action) { XposedHelpers.callMethod(executor, "execute", action); }
         @Override public void committed(Object tx, Runnable completion) {
-            XposedHelpers.callMethod(tx, "addTransactionCommittedListener",
-                    (java.util.concurrent.Executor) executor,
-                    (android.view.SurfaceControl.TransactionCommittedListener) completion::run);
+            MiStepTransactionCommit.add(tx, (java.util.concurrent.Executor) executor, completion);
         }
         @Override public void await(BooleanSupplier condition, long timeout, Consumer<Boolean> completion) {
             final long deadline = android.os.SystemClock.uptimeMillis() + timeout;

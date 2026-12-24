@@ -120,15 +120,13 @@ final class MiStepTopRotation {
         Object corners = empty(loader, "RoundedCorners", "NO_ROUNDED_CORNERS");
         Object privacy = XposedHelpers.newInstance(XposedHelpers.findClass(
                 "android.view.PrivacyIndicatorBounds", loader), (Object) new Rect[4], rotation);
-        Object shape = empty(loader, "DisplayShape", "NONE");
         XposedHelpers.setObjectField(info, "displayCutout", cutout);
         XposedHelpers.setObjectField(info, "roundedCorners", corners);
-        XposedHelpers.setObjectField(info, "displayShape", shape);
-        Object insets = XposedHelpers.newInstance(XposedHelpers.findClass(
-                "android.view.InsetsState", loader));
-        Object frames = XposedHelpers.newInstance(XposedHelpers.findClass(
-                "com.android.server.wm.DisplayFrames", loader),
-                insets, info, cutout, corners, privacy, shape);
+        Object frames = MiStepDisplayFrames.create(loader, info, cutout, corners, privacy, () -> {
+            Object shape = empty(loader, "DisplayShape", "NONE");
+            XposedHelpers.setObjectField(info, "displayShape", shape);
+            return shape;
+        });
         if (applying.containsKey(activity)) throw new IllegalStateException("TOP apply reentered");
         applying.put(activity, new Applying(task, carrier, config));
         try {
@@ -144,9 +142,15 @@ final class MiStepTopRotation {
         if (XposedHelpers.getObjectField(activity, "mFixedRotationTransformState") == null
                 || XposedHelpers.callMethod(activity, "getParent") == null) return;
         Object controller = XposedHelpers.getObjectField(activity, "mTransitionController");
-        if (Boolean.TRUE.equals(XposedHelpers.callMethod(controller, "useShellTransitionsRotation")))
-            XposedHelpers.callMethod(activity, "getOrCreateFixedRotationLeash",
-                    XposedHelpers.callMethod(activity, "getPendingTransaction"));
+        if (Boolean.TRUE.equals(XposedHelpers.callMethod(controller, "useShellTransitionsRotation"))) {
+            try {
+                XposedHelpers.callMethod(activity, "getOrCreateFixedRotationLeash",
+                        XposedHelpers.callMethod(activity, "getPendingTransaction"));
+            } catch (NoSuchMethodError missingTransactionOverload) {
+                // 旧版 WindowToken 由系统选择待提交的事务，旋转 leash 接口不收参数。
+                XposedHelpers.callMethod(activity, "getOrCreateFixedRotationLeash");
+            }
+        }
     }
 
     private static Object empty(ClassLoader loader, String type, String field) {

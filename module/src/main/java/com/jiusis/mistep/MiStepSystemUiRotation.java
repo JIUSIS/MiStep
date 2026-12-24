@@ -42,15 +42,27 @@ final class MiStepSystemUiRotation {
         int type = XposedHelpers.getIntField(attrs, "type");
         if (type == 2011 || type == 2012 || imeWindow(window)) return true;
         if (!"com.android.systemui".equals(XposedHelpers.getObjectField(attrs, "packageName"))) return false;
-        if (type == 2017 && "MiStepQuickAppPicker".contentEquals(
-                (CharSequence) XposedHelpers.callMethod(attrs, "getTitle"))) return false;
+        if (type == 2017) {
+            String title = String.valueOf(XposedHelpers.callMethod(attrs, "getTitle"));
+            if ("MiStepQuickAppPicker".equals(title) || "MiStepTilePicker".equals(title)
+                    || "MiStepCodePicker".equals(title) || "MiStepClipboard".equals(title))
+                return false;
+        }
         return type == 2000 || type == 2019 || type == 2040 || type == 2008 || type == 2014
                 || type == 2017 || type == 2020 || type == 2024;
     }
     private static Object state(Object token) {
         return XposedHelpers.getObjectField(token, "mFixedRotationTransformState");
     }
-    void update(Object window, Object display, Object main, Consumer<String> log) {
+    private static void ensureFixedRotationLeash(Object token, Object pendingTransaction) {
+        try {
+            XposedHelpers.callMethod(token, "getOrCreateFixedRotationLeash", pendingTransaction);
+        } catch (Throwable unavailable) {
+            XposedHelpers.callMethod(token, "getOrCreateFixedRotationLeash");
+        }
+    }
+    void update(Object window, Object display, Object main, boolean keepPhysicalNavigation,
+            Consumer<String> log) {
         if (updating || window == null || display == null || !systemWindow(window)
                 || XposedHelpers.callMethod(window, "getDisplayContent") != display) return;
         Object token = XposedHelpers.getObjectField(window, "mToken");
@@ -65,6 +77,10 @@ final class MiStepSystemUiRotation {
             }
             Object attrs = XposedHelpers.getObjectField(window, "mAttrs");
             int type = XposedHelpers.getIntField(attrs, "type");
+            // OS1 手机的原生手势仍沿物理屏底部；旋转 NavigationBar0 会把它拉到副格上方。
+            if (keepPhysicalNavigation && type == 2019
+                    && "NavigationBar0".contentEquals(String.valueOf(
+                            XposedHelpers.callMethod(attrs, "getTitle")))) mainState = null;
             if (mainState != null && (type == 2011 || type == 2012)) {
                 Object target = XposedHelpers.callMethod(display, "getImeInputTarget");
                 Object targetWindow = target == null ? null : XposedHelpers.callMethod(target, "getWindowState");
@@ -98,8 +114,7 @@ final class MiStepSystemUiRotation {
             // Its optional position leash would add that same translation a second time.
             Object controller = XposedHelpers.getObjectField(token, "mTransitionController");
             if (Boolean.TRUE.equals(XposedHelpers.callMethod(controller, "useShellTransitionsRotation")))
-                XposedHelpers.callMethod(token, "getOrCreateFixedRotationLeash",
-                        XposedHelpers.callMethod(token, "getPendingTransaction"));
+                ensureFixedRotationLeash(token, XposedHelpers.callMethod(token, "getPendingTransaction"));
             log.accept("main system UI rotation configured token=" + token);
         } finally { updating = false; }
     }
@@ -163,8 +178,7 @@ final class MiStepSystemUiRotation {
             owned.put(token, new Lease(installed, activityState));
             Object controller = XposedHelpers.getObjectField(token, "mTransitionController");
             if (Boolean.TRUE.equals(XposedHelpers.callMethod(controller, "useShellTransitionsRotation")))
-                XposedHelpers.callMethod(token, "getOrCreateFixedRotationLeash",
-                        XposedHelpers.callMethod(token, "getPendingTransaction"));
+                ensureFixedRotationLeash(token, XposedHelpers.callMethod(token, "getPendingTransaction"));
             log.accept("focused app IME native rotation configured rotation=" + rotation);
             return activity;
         } finally { updating = false; }

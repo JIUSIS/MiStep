@@ -17,11 +17,16 @@ public final class WorkspaceSettingsProvider extends ContentProvider {
         if (!allowed) {
             String[] packages = getContext().getPackageManager().getPackagesForUid(uid);
             if (packages != null) for (String name : packages)
-                if ("com.android.systemui".equals(name)) allowed = true;
+                if ("com.android.systemui".equals(name) || "com.android.settings".equals(name))
+                    allowed = true;
         }
-        if (!allowed) throw new SecurityException("Settings snapshots are restricted to Mi Step and SystemUI");
-        if (!WorkspaceSettingsStore.READ.equals(method)) throw new UnsupportedOperationException("Read only");
-        return WorkspaceSettingsStore.bundle(WorkspaceSettingsStore.read(getContext()));
+        if (!allowed) throw new SecurityException("Settings snapshots are restricted to Mi Step, SystemUI and Settings");
+        if (WorkspaceSettingsStore.READ.equals(method))
+            return WorkspaceSettingsStore.bundle(WorkspaceSettingsStore.read(getContext()));
+        // 分享栏动作的开关与顺序：模块进程写，SystemUI 进程只读。
+        if (WorkspaceSettingsStore.READ_SHARE_ACTIONS.equals(method))
+            return MiStepShareActionSettings.snapshot(getContext());
+        throw new UnsupportedOperationException("Read only");
     }
 
     @Override public String getType(Uri uri) { return "vnd.android.cursor.item/vnd.com.jiusis.mistep.settings"; }

@@ -6,23 +6,24 @@ import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.LauncherApps;
 import android.content.pm.ShortcutInfo;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Process;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
-import android.view.Gravity;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
-import android.graphics.Rect;
-import android.graphics.Bitmap;
 import android.widget.Toast;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.IntConsumer;
 
-/** User-selected, package-scoped scanner entry. Prefer the app's own published shortcut. */
+/**
+ * Provider selection attached to the control-center page.
+ */
 final class MiStepScanner {
     private static final String[] PACKAGES = {"com.tencent.mm", "com.eg.android.AlipayGphone"};
     private static final String[] NAMES = {"微信", "支付宝"};
@@ -30,33 +31,48 @@ final class MiStepScanner {
 
     private static final class Choice {
         final FrameLayout layer;
-        final LinearLayout panel;
+        final LinearLayout card;
         final MiStepTopBar host;
-        boolean closing, removed;
-        Runnable completion;
-        Choice(FrameLayout layer, LinearLayout panel, MiStepTopBar host) {
-            this.layer = layer; this.panel = panel; this.host = host;
+        final TextView title;
+        final TextView[] captions;
+        final CodeGlyph glyph;
+        final MiStepIconButton close;
+        boolean closing, finished;
+        Choice(FrameLayout layer, LinearLayout card, MiStepTopBar host,
+                TextView title, TextView[] captions, CodeGlyph glyph, MiStepIconButton close) {
+            this.layer = layer; this.card = card; this.host = host;
+            this.title = title; this.captions = captions; this.glyph = glyph; this.close = close;
+        }
+        void refreshAppearance() {
+            Context context = card.getContext();
+            boolean dark = ControlCenterPalette.darkBackground(context);
+            int primary = ControlCenterPalette.menuInk(dark, false, HyperOsStyle.textPrimary(context));
+            int secondary = ControlCenterPalette.menuInk(dark, true, HyperOsStyle.textSecondary(context));
+            title.setTextColor(primary);
+            close.setTint(primary);
+            for (TextView caption : captions) caption.setTextColor(secondary);
+            glyph.invalidate();
+            card.invalidate();
         }
         void dismiss(Runnable action, boolean animate) {
-            if (removed || closing && animate) return;
+            if (finished || (closing && animate)) return;
             closing = true;
-            host.coverCodeButtons(false, animate);
-            if (action != null) completion = action;
-            layer.setOnClickListener(null);
-            for (int i = 0; i < panel.getChildCount(); i++) panel.getChildAt(i).setEnabled(false);
-            panel.animate().withEndAction(null).cancel();
-            if (animate && panel.isAttachedToWindow()) {
-                panel.animate().alpha(0f).scaleX(.94f).scaleY(.94f).setDuration(140)
+            card.animate().withEndAction(null).cancel();
+            if (animate && card.isAttachedToWindow()) {
+                card.animate().alpha(0f).scaleX(.94f).scaleY(.94f).setDuration(140)
                         .setInterpolator(new android.view.animation.AccelerateInterpolator())
-                        .withEndAction(this::finish).start();
-            } else finish();
+                        .withEndAction(() -> finish(action)).start();
+            } else finish(action);
         }
-        void finish() {
-            if (removed) return;
-            removed = true;
-            if (chooser == this) chooser = null;
-            if (layer.getParent() instanceof ViewGroup) ((ViewGroup) layer.getParent()).removeView(layer);
-            if (completion != null) { Runnable action = completion; completion = null; action.run(); }
+        void finish(Runnable action) {
+            if (finished) return;
+            finished = true;
+            card.animate().withEndAction(null).cancel();
+            if (chooser == this) {
+                chooser = null;
+            }
+            if (layer.getParent() instanceof ViewGroup parent) parent.removeView(layer);
+            if (action != null) action.run();
         }
     }
 
@@ -76,103 +92,230 @@ final class MiStepScanner {
         message(context, "请从一步功能区打开扫一扫");
     }
 
-    static void bubble(MiStepTopBar host, View anchor, Rect area, Bitmap wallpaper,
-            int screenWidth, int screenHeight, String label, IntConsumer selected) {
+    /** 码种：标题决定图标与彩标，启动逻辑仍走原有的包/快捷方式选择。 */
+    private static int kind(String title) {
+        if ("付款码".equals(title)) return WorkspaceOptions.PAYMENT;
+        if ("乘车码".equals(title)) return WorkspaceOptions.TRANSIT;
+        return WorkspaceOptions.SCANNER;
+    }
+
+    static void bubble(MiStepTopBar host, FrameLayout page, int controlsTop,
+            int controlsBottom, String label, IntConsumer selected) {
         closeImmediately();
-        if (area.isEmpty() || !host.isAttachedToWindow()) return;
-        Context context = host.getContext();
+        if (!page.isShown() || page.getWidth() < 1 || page.getHeight() < 1) return;
+        controlsTop = Math.max(0, Math.min(controlsTop, page.getHeight() - 1));
+        controlsBottom = Math.max(controlsTop + 1, Math.min(controlsBottom, page.getHeight()));
+        try {
+            showBubble(host, page, controlsTop, controlsBottom, label, selected);
+        } catch (RuntimeException unavailable) {
+            closeImmediately();
+            MiStepOs4Controls.failed("code picker", unavailable);
+            message(host.getContext(), "暂时无法打开" + label);
+        }
+    }
+
+    private static void showBubble(MiStepTopBar host, FrameLayout page, int controlsTop,
+            int controlsBottom, String label, IntConsumer selected) {
+        Context context = page.getContext();
         FrameLayout layer = new FrameLayout(context);
         layer.setOnClickListener(v -> close());
-        LinearLayout panel = new LinearLayout(context);
-        panel.setOrientation(LinearLayout.HORIZONTAL);
-        int padding = dp(context, 4);
-        panel.setPadding(padding, padding, padding, padding);
-        panel.setOnClickListener(v -> {});
-        panel.setElevation(dp(context, 6));
-        android.graphics.drawable.GradientDrawable background = new android.graphics.drawable.GradientDrawable();
-        background.setColor(0xff657178);
-        background.setCornerRadius(area.height() / 2f);
-        background.setStroke(Math.max(1, dp(context, .5f)), HyperOsStyle.stroke(context));
-        panel.setBackground(background);
-        panel.setClipToOutline(true);
+        layer.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        int kind = kind(label);
+        LinearLayout card = new LinearLayout(context);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(context, 12), dp(context, 4), dp(context, 12), dp(context, 4));
+        MiStepControlSurface surface = new MiStepControlSurface(card, host.controlBackdrop());
+        surface.setTone(MiStepControlSurface.Tone.MENU);
+        surface.setRadiusPx(dp(context, 20));
+        card.setBackground(surface);
+        card.setClickable(true);
+        card.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+        card.setContentDescription(label + "方式");
+
+        // 顶行：码种小图标 + 标题 + 关闭。
+        LinearLayout header = new LinearLayout(context);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setBaselineAligned(false);
+        header.setMinimumHeight(dp(context, 32));
+        CodeGlyph glyph = new CodeGlyph(context, kind);
+        header.addView(glyph, new LinearLayout.LayoutParams(dp(context, 24), dp(context, 24)));
+        TextView title = MiStepCenteredPopup.title(context, label);
+        title.setTextSize(15);
+        title.setSingleLine();
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams titleBounds = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        titleBounds.setMarginStart(Math.round(CapsuleContent.gap(
+                context.getResources().getDisplayMetrics().density,
+                title.getPaint().descent() - title.getPaint().ascent())));
+        header.addView(title, titleBounds);
+        MiStepIconButton close = new MiStepIconButton(context, MiStepIconButton.CLOSE, "收起" + label, true);
+        header.addView(close, new LinearLayout.LayoutParams(dp(context, 36), dp(context, 34)));
+        card.addView(header, new LinearLayout.LayoutParams(-1, -2));
+
+        // 下排：三颗品牌方圆键 + 正下方小字标签。
+        LinearLayout keys = new LinearLayout(context);
+        keys.setOrientation(LinearLayout.HORIZONTAL);
+        keys.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+        keys.setBaselineAligned(false);
+        int edge = Math.min(dp(context, 4), page.getWidth() / 8);
+        int panelWidth = Math.min(dp(context, 234), page.getWidth() - 2 * edge);
+        int controlsHeight = controlsBottom - controlsTop;
+        int keySize = Math.max(1, Math.min(dp(context, 43), Math.min(
+                (panelWidth - dp(context, 32)) / 3, controlsHeight - dp(context, 65))));
+        TextView[] captions = new TextView[3];
         for (int which : new int[]{1, 0, 2}) {
             boolean available = which == 2 || installed(context, PACKAGES[which]);
-            String provider = which == 2 ? "钱包" : NAMES[which];
-            ProviderButton button = new ProviderButton(context, which, provider, available);
-            button.setOnClickListener(v -> {
-                if (!available) { message(context, "请先安装" + NAMES[which]); return; }
+            String provider = which == 2 ? (kind == WorkspaceOptions.SCANNER ? "系统扫" : "钱包")
+                    : NAMES[which];
+            LinearLayout column = new LinearLayout(context);
+            column.setOrientation(LinearLayout.VERTICAL);
+            column.setGravity(Gravity.CENTER_HORIZONTAL);
+            BrandKey key = new BrandKey(context, which, provider, available,
+                    kind == WorkspaceOptions.SCANNER);
+            key.setOnClickListener(v -> {
                 Choice current = chooser;
-                if (current != null) current.dismiss(() -> selected.accept(which), true);
+                if (current == null || current.layer != layer || current.closing) return;
+                if (!available) { message(context, "请先安装" + NAMES[which]); return; }
+                current.dismiss(() -> selected.accept(which), true);
             });
-            panel.addView(button, new LinearLayout.LayoutParams(0, -1, 1));
+            column.addView(key, new LinearLayout.LayoutParams(keySize, keySize));
+            TextView caption = new CapsuleLabel(context, 0f, 1f);
+            caption.setText(provider);
+            caption.setGravity(Gravity.CENTER);
+            caption.setSingleLine();
+            caption.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            caption.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11f);
+            captions[which] = caption;
+            LinearLayout.LayoutParams captionBounds = new LinearLayout.LayoutParams(-1, -2);
+            captionBounds.topMargin = dp(context, 3);
+            column.addView(caption, captionBounds);
+            keys.addView(column, new LinearLayout.LayoutParams(0, -2, 1));
         }
-        FrameLayout.LayoutParams card = new FrameLayout.LayoutParams(area.width(), area.height());
-        card.leftMargin = area.left; card.topMargin = area.top;
-        layer.addView(panel, card);
-        chooser = new Choice(layer, panel, host);
-        host.coverCodeButtons(true, true);
-        host.addView(layer, new FrameLayout.LayoutParams(-1, -1));
-        panel.setPivotX(area.width() / 2f); panel.setPivotY(area.height() / 2f);
-        panel.setAlpha(0f); panel.setScaleX(.94f); panel.setScaleY(.94f);
-        panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(180)
-                .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
+        LinearLayout.LayoutParams keyBounds = new LinearLayout.LayoutParams(-1, -2);
+        keyBounds.topMargin = dp(context, 2);
+        card.addView(keys, keyBounds);
+
+        card.measure(View.MeasureSpec.makeMeasureSpec(panelWidth, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(controlsHeight, View.MeasureSpec.AT_MOST));
+        int cardHeight = card.getMeasuredHeight();
+        FrameLayout.LayoutParams position = new FrameLayout.LayoutParams(panelWidth, cardHeight);
+        position.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        position.topMargin = ControlCenterGeometry.codeMenuTop(controlsTop, controlsBottom, cardHeight);
+        layer.addView(card, position);
+        Choice next = new Choice(layer, card, host, title, captions, glyph, close);
+        chooser = next;
+        close.setOnClickListener(v -> next.dismiss(null, true));
+        next.refreshAppearance();
+        page.addView(layer, new FrameLayout.LayoutParams(-1, -1));
+        MiStepCenteredPopup.animateOpen(card);
     }
 
     static void close() { if (chooser != null) chooser.dismiss(null, true); }
     static void closeImmediately() { if (chooser != null) chooser.dismiss(null, false); }
 
-    private static final class ProviderButton extends FrameLayout {
-        final View circle;
-        ProviderButton(Context context, int provider, String name, boolean available) {
+    static void closeAfterConfiguration() {
+        Choice current = chooser;
+        if (current != null) current.host.post(() -> {
+            if (chooser == current) current.dismiss(null, false);
+        });
+    }
+
+    static void refreshAppearance(MiStepTopBar host) {
+        if (chooser != null && chooser.host == host) chooser.refreshAppearance();
+    }
+
+    /** 浮卡顶行的小码种图标，用同一套 24 单位轮廓符号。 */
+    private static final class CodeGlyph extends View {
+        private final MiStepControlsIcon icon;
+        private final int kind;
+
+        CodeGlyph(Context context, int kind) {
             super(context);
-            setContentDescription(name + (available ? "" : "，未安装"));
-            setBackground(HyperOsStyle.pressableItem(context, 24));
-            final int color = 0xff7d888f;
-            circle = new View(context) {
-                final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-                protected void onDraw(android.graphics.Canvas canvas) {
-                    int saved = canvas.save();
-                    float size = Math.min(getWidth(), getHeight()) * .6f;
-                    canvas.translate((getWidth() - size) / 2, (getHeight() - size) / 2);
-                    canvas.scale(size / 24, size / 24);
-                    paint.setColor(0xffffffff); paint.setStyle(android.graphics.Paint.Style.FILL);
-                    if (provider == 1) {
-                        paint.setTypeface(android.graphics.Typeface.DEFAULT_BOLD); paint.setTextSize(22);
-                        paint.setTextAlign(android.graphics.Paint.Align.CENTER);
-                        canvas.drawText("支", 12, 20, paint);
-                    } else if (provider == 0) {
-                        canvas.drawOval(1, 3, 16, 15, paint); canvas.drawOval(9, 10, 23, 21, paint);
-                        android.graphics.Path tails = new android.graphics.Path();
-                        tails.moveTo(4, 12); tails.lineTo(3, 17); tails.lineTo(9, 14);
-                        tails.moveTo(17, 19); tails.lineTo(21, 23); tails.lineTo(20, 17);
-                        canvas.drawPath(tails, paint);
-                        paint.setColor(color);
-                        for (float[] point : new float[][]{{6,8},{11,8},{13,14.5f},{18,14.5f}})
-                            canvas.drawCircle(point[0], point[1], 1, paint);
-                    } else {
-                        paint.setStyle(android.graphics.Paint.Style.STROKE); paint.setStrokeWidth(1.8f);
-                        android.graphics.Path wallet = new android.graphics.Path();
-                        wallet.addRoundRect(2, 5, 22, 20, 3, 3, android.graphics.Path.Direction.CW);
-                        canvas.drawPath(wallet, paint); canvas.drawLine(3, 9, 21, 9, paint);
-                        canvas.drawLine(16, 12, 22, 12, paint); canvas.drawLine(16, 16, 22, 16, paint);
-                        canvas.drawLine(16, 12, 16, 16, paint);
-                    }
-                    canvas.restoreToCount(saved);
-                }
-            };
-            android.graphics.drawable.GradientDrawable disc = new android.graphics.drawable.GradientDrawable();
-            disc.setShape(android.graphics.drawable.GradientDrawable.OVAL); disc.setColor(color);
-            circle.setBackground(disc); circle.setAlpha(available ? 1f : .5f);
-            circle.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            addView(circle, new FrameLayout.LayoutParams(1, 1));
+            this.kind = kind;
+            icon = new MiStepControlsIcon(kind == WorkspaceOptions.PAYMENT ? MiStepControlsIcon.PAYMENT
+                    : kind == WorkspaceOptions.TRANSIT ? MiStepControlsIcon.TRANSIT : MiStepControlsIcon.SCAN);
+            setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         }
-        protected void onMeasure(int widthSpec, int heightSpec) {
-            int width = View.MeasureSpec.getSize(widthSpec), height = View.MeasureSpec.getSize(heightSpec);
-            int diameter = Math.max(1, Math.min(width - dp(getContext(), 8), height - dp(getContext(), 8)));
-            FrameLayout.LayoutParams icon = (FrameLayout.LayoutParams) circle.getLayoutParams();
-            icon.width = icon.height = diameter; icon.leftMargin = (width - diameter) / 2;
-            icon.topMargin = (height - diameter) / 2;
-            super.onMeasure(widthSpec, heightSpec);
+
+        @Override protected void onDraw(android.graphics.Canvas canvas) {
+            int color = ControlCenterPalette.code(kind, ControlCenterPalette.darkBackground(getContext()));
+            icon.drawCentered(canvas, getWidth(), getHeight(),
+                    Math.min(getWidth(), getHeight()), color, false);
+        }
+    }
+
+    /** 纯平单色品牌方圆键：支付宝蓝「支」、微信绿双气泡、钱包深灰。 */
+    private static final class BrandKey extends View {
+        private final int provider;
+        private final boolean system;
+        private final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.RectF plate = new android.graphics.RectF();
+        private final Rect brandInk = new Rect();
+        private final MiStepControlsIcon systemIcon = new MiStepControlsIcon(MiStepControlsIcon.SCAN);
+        private final int color;
+        private final boolean available;
+
+        BrandKey(Context context, int provider, String name, boolean available, boolean system) {
+            super(context);
+            this.provider = provider;
+            this.system = system;
+            this.available = available;
+            this.color = switch (provider) {
+                case 1 -> 0xff236ed0;
+                case 0 -> 0xff188752;
+                default -> HyperOsStyle.dark(context) ? 0xff616d84 : 0xff56657c;
+            };
+            setContentDescription(name + (available ? "" : "，未安装"));
+            setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+            setClickable(true);
+            setFocusable(true);
+        }
+
+        @Override protected void onDraw(android.graphics.Canvas canvas) {
+            float radius = Math.min(getWidth(), getHeight()) * .32f;
+            paint.setStyle(android.graphics.Paint.Style.FILL);
+            paint.setColor(color);
+            paint.setAlpha(available ? 255 : 130);
+            plate.set(0, 0, getWidth(), getHeight());
+            canvas.drawRoundRect(plate, radius, radius, paint);
+            if (system) {
+                systemIcon.drawCentered(canvas, getWidth(), getHeight(),
+                        Math.min(getWidth(), getHeight()) * .62f, 0xffffffff, false);
+                return;
+            }
+            int save = canvas.save();
+            float size = Math.min(getWidth(), getHeight()) * .6f;
+            canvas.translate((getWidth() - size) / 2f, (getHeight() - size) / 2f);
+            canvas.scale(size / 24f, size / 24f);
+            paint.setColor(0xffffffff);
+            paint.setStyle(android.graphics.Paint.Style.FILL);
+            if (provider == 1) {
+                paint.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+                paint.setTextSize(22);
+                CapsuleLabel.drawInk(canvas, "支", 12, 12, paint, brandInk);
+            } else if (provider == 0) {
+                canvas.drawOval(1, 3, 16, 15, paint);
+                canvas.drawOval(9, 10, 23, 21, paint);
+                android.graphics.Path tails = new android.graphics.Path();
+                tails.moveTo(4, 12); tails.lineTo(3, 17); tails.lineTo(9, 14);
+                tails.moveTo(17, 19); tails.lineTo(21, 23); tails.lineTo(20, 17);
+                canvas.drawPath(tails, paint);
+                paint.setColor(color);
+                for (float[] point : new float[][]{{6, 8}, {11, 8}, {13, 14.5f}, {18, 14.5f}})
+                    canvas.drawCircle(point[0], point[1], 1, paint);
+            } else {
+                paint.setStyle(android.graphics.Paint.Style.STROKE);
+                paint.setStrokeWidth(1.8f);
+                android.graphics.Path wallet = new android.graphics.Path();
+                wallet.addRoundRect(2, 5, 22, 20, 3, 3, android.graphics.Path.Direction.CW);
+                canvas.drawPath(wallet, paint);
+                canvas.drawLine(3, 9, 21, 9, paint);
+                canvas.drawLine(16, 12, 22, 12, paint);
+                canvas.drawLine(16, 16, 22, 16, paint);
+                canvas.drawLine(16, 12, 16, 16, paint);
+            }
+            canvas.restoreToCount(save);
         }
     }
 

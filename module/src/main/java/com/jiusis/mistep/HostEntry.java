@@ -15,9 +15,12 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.database.ContentObserver;
 import android.os.Build;
+import android.os.FileObserver;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
@@ -26,6 +29,9 @@ import android.view.animation.PathInterpolator;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileReader;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
@@ -85,6 +91,14 @@ public class HostEntry implements IXposedHookLoadPackage {
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
+        if (MiStepPortalExtraction.CATCHER.equals(lpparam.packageName)) {
+            MiStepPortalExtraction.installCatcher(lpparam.classLoader);
+            return;
+        }
+        if (MiStepPortalExtraction.PORTAL.equals(lpparam.packageName)) {
+            MiStepPortalExtraction.installPortal(lpparam.classLoader);
+            return;
+        }
         if ("com.android.settings".equals(lpparam.packageName)) {
             SystemSettingsEntry.install(lpparam.classLoader);
             return;
@@ -101,10 +115,15 @@ public class HostEntry implements IXposedHookLoadPackage {
         }
         if (!SYSTEMUI.equals(lpparam.packageName)) {
             // Raw correction is owned by the system publisher; never invert it twice in apps.
+            if (lpparam.isFirstApplication && lpparam.appInfo != null
+                    && MiStepAppContentSource.supports(lpparam.packageName, lpparam.appInfo.uid))
+                MiStepAppContentSource.install();
             return;
         }
         final ClassLoader cl = lpparam.classLoader;
-        log("=== attached to " + SYSTEMUI + " build=1.0.4 upper-task upper-lock upper-adaptive two-finger composed-top top-effective-dpi readable-top upper-config-v3 upper-manual-center upper-dpi242 upper-no-native-caption-v3 upper-roll-return upper-no-main-roll-v1 upper-uniform242 upper-top-raw main-panel-touch whole-app entry-fullscreen clone-launch-users main-reveal transient-entry main-stable-frame recents-coexist fullscreen-entry-parent quick-app-pins quick-app-dialog quick-app-glass system-scope fixed-cc-icons-v6-local-slider-theme upper-live-background-v1 status-island-swap-v1 corner-terminal-v3 swap-panel-stays-collapsed-v2 os3-shell-v5 top-live-roll-v2 ime-focus-v5 top-live-collect-v2 top-insets-v2-first-layout touch-focus-v6 swap-live-overlay-v1 top-native-bars-return-v1 top-direction-no-taskinfo-v1 top-pointer-focus-v1 main-composition-sampling-v1 main-bars-owner-v1 top-live-surface-v3 top-horizontal-dismiss-v1 cc-two-pages-v1 side-preflight-diagnostics-v1 side-launch-bal-v1 top-collect-admission-reveal-v1 lyrics-session-token-v1 lyrics-kugou-album-id-v1 lyrics-miui-qq-id-v1 lyrics-miui-joined-fallback-v1 phone-top-live-config-scope-v2 phone-top-metrics-activity-stack-v1 phone-live-rotation-fit-v1 settings-live-resize-v1 top-portrait-native-dpi-v1 top-local-config-shared-state-v1 top-shared-live-leash-v1 inactive-rotation-cleanup-v1 native-finish-activity-gate-v1 top-independent-pages-v1 top-preserved-window-relaunch-v1 top-portrait-original-density-v1 top-close-surface-lifetime-v1 desktop-top-retained-launch-v2 desktop-top-retained-launch-v4 desktop-top-retained-launch-v5 multiside-swap-visible-v2 rail-fling-v1 side-scroll-v13 donor-feed-v1 fixed-side-compaction-v1 donor-grid-v2 side-touch-viewport-v1 retained-resume-group-v2 tablet-side-scroll-v1 tablet-portrait-tools-v1 tablet-push-reveal-v1 phone-top-back-leash-v2 stable-integrated-1000257 ===");
+        log("cross-app drag exit observer available=" + MiStepContentDrag.installExitObserver(cl));
+        MiStepPortalInput.installViewRoot(cl);
+        log("=== attached to " + SYSTEMUI + " build=1.1.0 upper-task upper-lock upper-adaptive two-finger composed-top top-effective-dpi readable-top upper-config-v3 upper-manual-center upper-dpi242 upper-no-native-caption-v3 upper-roll-return upper-no-main-roll-v1 upper-uniform242 upper-top-raw main-panel-touch whole-app entry-fullscreen clone-launch-users main-reveal transient-entry main-stable-frame recents-coexist fullscreen-entry-parent quick-app-pins quick-app-dialog quick-app-glass system-scope fixed-cc-icons-v6-local-slider-theme upper-live-background-v1 status-island-swap-v1 corner-terminal-v3 swap-panel-stays-collapsed-v2 os3-shell-v5 top-live-roll-v2 ime-focus-v5 top-live-collect-v2 top-insets-v2-first-layout touch-focus-v6 swap-live-overlay-v1 top-native-bars-return-v1 top-direction-no-taskinfo-v1 top-pointer-focus-v1 main-composition-sampling-v1 main-bars-owner-v1 top-live-surface-v3 top-horizontal-dismiss-v1 cc-two-pages-v1 side-preflight-diagnostics-v1 side-launch-bal-v1 top-collect-admission-reveal-v1 lyrics-session-token-v1 lyrics-kugou-album-id-v1 lyrics-miui-qq-id-v1 lyrics-miui-joined-fallback-v1 phone-top-live-config-scope-v2 phone-top-metrics-activity-stack-v1 phone-live-rotation-fit-v1 settings-live-resize-v1 top-portrait-native-dpi-v1 top-local-config-shared-state-v1 top-shared-live-leash-v1 inactive-rotation-cleanup-v1 native-finish-activity-gate-v1 top-independent-pages-v1 top-preserved-window-relaunch-v1 top-portrait-original-density-v1 top-close-surface-lifetime-v1 desktop-top-retained-launch-v2 desktop-top-retained-launch-v4 desktop-top-retained-launch-v5 multiside-swap-visible-v2 rail-fling-v1 side-scroll-v13 donor-feed-v1 fixed-side-compaction-v1 donor-grid-v2 side-touch-viewport-v1 retained-resume-group-v2 tablet-side-scroll-v1 tablet-portrait-tools-v1 tablet-push-reveal-v1 phone-top-back-leash-v2 1.1.0-1010000 ===");
         try {
             NativeMultiWindowUnlock.install(cl, false);
             MiStepSystemActions.install(cl);
@@ -113,6 +132,7 @@ public class HostEntry implements IXposedHookLoadPackage {
             MiStepIslandMonitorInput.install(cl, () -> sContext);
             MiStepStatusBarSampling.install(cl);
             MiStepStatusBar.install(cl);
+            MiStepShadeBlur.install(cl, MiStepHost::workspaceShadeBlurActive);
             MiStepTopNativeCaption.install(cl);
             MiStepPanelInput.install(cl);
             MiStepBiometricWindow.install(cl);
@@ -126,6 +146,8 @@ public class HostEntry implements IXposedHookLoadPackage {
             hookRecentsWallpaper(cl);
             hookBackGestureDiagnostics(cl);
             hookTransitionBounds(cl);
+            MiStepLiveSwapGuard.setLogger(HostEntry::log);
+            MiStepLiveSwapGuard.install(cl);
         } catch (Throwable t) {
             log("hooks failed: " + t);
         }
@@ -137,7 +159,7 @@ public class HostEntry implements IXposedHookLoadPackage {
      * Manual floating preferences remain owned by the keyboard.
      */
     private static void hookMiTypeAutoFloating(ClassLoader cl) {
-        log("=== attached to com.xiaomi.type build=1.0.4 upper-task upper-lock upper-adaptive two-finger composed-top top-effective-dpi readable-top upper-config-v3 upper-manual-center upper-dpi242 upper-no-native-caption-v3 upper-roll-return upper-no-main-roll-v1 upper-uniform242 upper-top-raw main-panel-touch whole-app entry-fullscreen clone-launch-users main-reveal transient-entry main-stable-frame recents-coexist fullscreen-entry-parent quick-app-pins quick-app-dialog quick-app-glass system-scope fixed-cc-icons-v6-local-slider-theme upper-live-background-v1 status-island-swap-v1 corner-terminal-v3 swap-panel-stays-collapsed-v2 os3-shell-v5 top-live-roll-v2 ime-focus-v5 top-live-collect-v2 top-insets-v2-first-layout touch-focus-v6 swap-live-overlay-v1 top-native-bars-return-v1 top-direction-no-taskinfo-v1 top-pointer-focus-v1 main-composition-sampling-v1 main-bars-owner-v1 top-live-surface-v3 top-horizontal-dismiss-v1 cc-two-pages-v1 side-preflight-diagnostics-v1 side-launch-bal-v1 top-collect-admission-reveal-v1 lyrics-session-token-v1 lyrics-kugou-album-id-v1 lyrics-miui-qq-id-v1 lyrics-miui-joined-fallback-v1 phone-top-live-config-scope-v2 phone-top-metrics-activity-stack-v1 phone-live-rotation-fit-v1 settings-live-resize-v1 top-portrait-native-dpi-v1 top-local-config-shared-state-v1 top-shared-live-leash-v1 inactive-rotation-cleanup-v1 native-finish-activity-gate-v1 top-independent-pages-v1 top-preserved-window-relaunch-v1 top-portrait-original-density-v1 top-close-surface-lifetime-v1 desktop-top-retained-launch-v2 desktop-top-retained-launch-v4 desktop-top-retained-launch-v5 multiside-swap-visible-v2 rail-fling-v1 side-scroll-v13 donor-feed-v1 fixed-side-compaction-v1 donor-grid-v2 side-touch-viewport-v1 retained-resume-group-v2 tablet-side-scroll-v1 tablet-portrait-tools-v1 tablet-push-reveal-v1 phone-top-back-leash-v2 stable-integrated-1000257 ===");
+        log("=== attached to com.xiaomi.type build=1.1.0 upper-task upper-lock upper-adaptive two-finger composed-top top-effective-dpi readable-top upper-config-v3 upper-manual-center upper-dpi242 upper-no-native-caption-v3 upper-roll-return upper-no-main-roll-v1 upper-uniform242 upper-top-raw main-panel-touch whole-app entry-fullscreen clone-launch-users main-reveal transient-entry main-stable-frame recents-coexist fullscreen-entry-parent quick-app-pins quick-app-dialog quick-app-glass system-scope fixed-cc-icons-v6-local-slider-theme upper-live-background-v1 status-island-swap-v1 corner-terminal-v3 swap-panel-stays-collapsed-v2 os3-shell-v5 top-live-roll-v2 ime-focus-v5 top-live-collect-v2 top-insets-v2-first-layout touch-focus-v6 swap-live-overlay-v1 top-native-bars-return-v1 top-direction-no-taskinfo-v1 top-pointer-focus-v1 main-composition-sampling-v1 main-bars-owner-v1 top-live-surface-v3 top-horizontal-dismiss-v1 cc-two-pages-v1 side-preflight-diagnostics-v1 side-launch-bal-v1 top-collect-admission-reveal-v1 lyrics-session-token-v1 lyrics-kugou-album-id-v1 lyrics-miui-qq-id-v1 lyrics-miui-joined-fallback-v1 phone-top-live-config-scope-v2 phone-top-metrics-activity-stack-v1 phone-live-rotation-fit-v1 settings-live-resize-v1 top-portrait-native-dpi-v1 top-local-config-shared-state-v1 top-shared-live-leash-v1 inactive-rotation-cleanup-v1 native-finish-activity-gate-v1 top-independent-pages-v1 top-preserved-window-relaunch-v1 top-portrait-original-density-v1 top-close-surface-lifetime-v1 desktop-top-retained-launch-v2 desktop-top-retained-launch-v4 desktop-top-retained-launch-v5 multiside-swap-visible-v2 rail-fling-v1 side-scroll-v13 donor-feed-v1 fixed-side-compaction-v1 donor-grid-v2 side-touch-viewport-v1 retained-resume-group-v2 tablet-side-scroll-v1 tablet-portrait-tools-v1 tablet-push-reveal-v1 phone-top-back-leash-v2 1.1.0-1010000 ===");
         try {
             Class<?> service = XposedHelpers.findClass("com.mi.ime.MiInputMethodService", cl);
             XposedHelpers.findAndHookMethod(service, "handleSpacePressureAutoFloating",
@@ -175,17 +197,29 @@ public class HostEntry implements IXposedHookLoadPackage {
     private static volatile Object sDisplayContent;
     private static volatile Object sSystemContext;
     private static volatile boolean sZoomed;
+    private static volatile boolean sConversationRegistered;
+    private static volatile boolean sPasteRegistered;
+    private static final ThreadLocal<Boolean> sAdjustingLegacyAlwaysOnTop = new ThreadLocal<>();
     private static volatile ZoomTarget sZoomTarget;
     /** 缩放动画只在 WM handler 上创建/取消；帧内矩阵仍在 mGlobalLock 内应用。 */
     private static volatile ValueAnimator sZoomAnimator;
     private static volatile String sZoomAnimKey;
     private static volatile boolean sZoomFrameApply;
+    /** 标记本模块自己下发的 applyMagnificationSpec，避免被外部重置拦截误伤。 */
+    private static final ThreadLocal<Boolean> sApplyingOwnMagnificationSpec = new ThreadLocal<>();
+    private static volatile long sExternalResetLogAt;
     private static volatile PathInterpolator zoomAnimInterpolator;
     private static volatile float sZoomScale = 1f, sZoomOffset, sZoomOffsetX;
-    private static final long sZoomWatcherStarted = System.currentTimeMillis();
     private static final MiStepKeyguardZoom sKeyguardZoom = new MiStepKeyguardZoom();
-    private static final ZoomChannelState sZoomChannels = new ZoomChannelState(sZoomWatcherStarted);
-    private static volatile android.os.FileObserver sZoomFileObserver;
+    private static final ZoomChannelState sZoomChannels = new ZoomChannelState(System.currentTimeMillis());
+    private static final Runnable ZOOM_LEASE_EXPIRY = HostEntry::dispatchCurrentZoom;
+    private static final String ZOOM_SETTING = "mistep_zoom";
+    private static final String ZOOM_FILE = "mistep-zoom";
+    private static final File SYSTEM_ZOOM_DIR = new File("/data/system");
+    private static final File SYSTEM_UI_ZOOM_DIR = new File("/data/user_de/0/com.android.systemui/files");
+    // Transport registration and file reads are confined to the bridge handler.
+    private static boolean sZoomSettingsObserved;
+    private static FileObserver sSystemZoomObserver, sSystemUiZoomObserver, sSystemUiZoomParentObserver;
     private static volatile Handler sZoomBridgeHandler;
     private static volatile boolean sHostZoomed;
     private static volatile long sUnlockPhysicalShadeGeneration, sUnlockPhysicalShadeUntil;
@@ -225,7 +259,17 @@ public class HostEntry implements IXposedHookLoadPackage {
             new java.util.WeakHashMap<>();
 
     static void setHostZoomed(boolean zoomed) {
+        boolean changed = sHostZoomed != zoomed;
         sHostZoomed = zoomed;
+        if (changed && sContext != null) {
+            try {
+                // 工作区开合状态变化时主动通知状态栏磁贴刷新激活态，未添加磁贴时为空操作。
+                android.service.quicksettings.TileService.requestListeningState(sContext,
+                        new android.content.ComponentName("com.jiusis.mistep",
+                                EntryPortalPolicy.TILE_SERVICE_CLASS));
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     private static final class ZoomTarget {
@@ -269,46 +313,18 @@ public class HostEntry implements IXposedHookLoadPackage {
      * 与锤子Mi Step的 MagnificationSpecSmt / applyZoomedMatrixSmt 是同一机制的官方版本。
      */
     private void hookSystemServer(ClassLoader cl) {
-        log("=== attached to system_server (android) build=1.0.4 upper-task upper-lock upper-adaptive two-finger composed-top top-effective-dpi readable-top upper-config-v3 upper-manual-center upper-dpi242 upper-no-native-caption-v3 upper-roll-return upper-no-main-roll-v1 upper-uniform242 upper-top-raw main-panel-touch whole-app entry-fullscreen clone-launch-users main-reveal transient-entry main-stable-frame recents-coexist fullscreen-entry-parent quick-app-pins quick-app-dialog quick-app-glass system-scope fixed-cc-icons-v6-local-slider-theme upper-live-background-v1 status-island-swap-v1 corner-terminal-v3 swap-panel-stays-collapsed-v2 os3-shell-v5 top-live-roll-v2 ime-focus-v5 top-live-collect-v2 top-insets-v2-first-layout touch-focus-v6 swap-live-overlay-v1 top-native-bars-return-v1 top-direction-no-taskinfo-v1 top-pointer-focus-v1 main-composition-sampling-v1 main-bars-owner-v1 top-live-surface-v3 top-horizontal-dismiss-v1 cc-two-pages-v1 side-preflight-diagnostics-v1 side-launch-bal-v1 top-collect-admission-reveal-v1 lyrics-session-token-v1 lyrics-kugou-album-id-v1 lyrics-miui-qq-id-v1 lyrics-miui-joined-fallback-v1 phone-top-live-config-scope-v2 phone-top-metrics-activity-stack-v1 phone-live-rotation-fit-v1 settings-live-resize-v1 top-portrait-native-dpi-v1 top-local-config-shared-state-v1 top-shared-live-leash-v1 inactive-rotation-cleanup-v1 native-finish-activity-gate-v1 top-independent-pages-v1 top-preserved-window-relaunch-v1 top-portrait-original-density-v1 top-close-surface-lifetime-v1 desktop-top-retained-launch-v2 desktop-top-retained-launch-v4 desktop-top-retained-launch-v5 multiside-swap-visible-v2 rail-fling-v1 side-scroll-v13 donor-feed-v1 fixed-side-compaction-v1 donor-grid-v2 side-touch-viewport-v1 retained-resume-group-v2 tablet-side-scroll-v1 tablet-portrait-tools-v1 tablet-push-reveal-v1 phone-top-back-leash-v2 stable-integrated-1000257 ===");
+        sZoomChannels.startClock(System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime());
+        log("=== attached to system_server (android) build=1.1.0 upper-task upper-lock upper-adaptive two-finger composed-top top-effective-dpi readable-top upper-config-v3 upper-manual-center upper-dpi242 upper-no-native-caption-v3 upper-roll-return upper-no-main-roll-v1 upper-uniform242 upper-top-raw main-panel-touch whole-app entry-fullscreen clone-launch-users main-reveal transient-entry main-stable-frame recents-coexist fullscreen-entry-parent quick-app-pins quick-app-dialog quick-app-glass system-scope fixed-cc-icons-v6-local-slider-theme upper-live-background-v1 status-island-swap-v1 corner-terminal-v3 swap-panel-stays-collapsed-v2 os3-shell-v5 top-live-roll-v2 ime-focus-v5 top-live-collect-v2 top-insets-v2-first-layout touch-focus-v6 swap-live-overlay-v1 top-native-bars-return-v1 top-direction-no-taskinfo-v1 top-pointer-focus-v1 main-composition-sampling-v1 main-bars-owner-v1 top-live-surface-v3 top-horizontal-dismiss-v1 cc-two-pages-v1 side-preflight-diagnostics-v1 side-launch-bal-v1 top-collect-admission-reveal-v1 lyrics-session-token-v1 lyrics-kugou-album-id-v1 lyrics-miui-qq-id-v1 lyrics-miui-joined-fallback-v1 phone-top-live-config-scope-v2 phone-top-metrics-activity-stack-v1 phone-live-rotation-fit-v1 settings-live-resize-v1 top-portrait-native-dpi-v1 top-local-config-shared-state-v1 top-shared-live-leash-v1 inactive-rotation-cleanup-v1 native-finish-activity-gate-v1 top-independent-pages-v1 top-preserved-window-relaunch-v1 top-portrait-original-density-v1 top-close-surface-lifetime-v1 desktop-top-retained-launch-v2 desktop-top-retained-launch-v4 desktop-top-retained-launch-v5 multiside-swap-visible-v2 rail-fling-v1 side-scroll-v13 donor-feed-v1 fixed-side-compaction-v1 donor-grid-v2 side-touch-viewport-v1 retained-resume-group-v2 tablet-side-scroll-v1 tablet-portrait-tools-v1 tablet-push-reveal-v1 phone-top-back-leash-v2 1.1.0-1010000 ===");
         MiStepRecents.install(cl);
+        MiStepRecents.keepManagerDuringNavigation(cl, () -> sZoomed && !sKeyguardZoom.blocked());
+        log("cross-app drag native route available=" + MiStepContentDrop.install(cl, () -> sZoomed));
+        log("cross-app drop permission bridge available="
+                + MiStepContentPermissionBridge.install(cl, () -> sDisplayContent, () -> sZoomed));
+        log("editor paste hook available="
+                + MiStepEditorPaste.install(cl, () -> sDisplayContent, () -> sZoomed));
+        MiStepPortalInput.installServer(cl, () -> sDisplayContent, () -> sZoomed);
         NativeRawInputBridge.install();
-        try {
-            Class<?> dc = XposedHelpers.findClass("com.android.server.wm.DisplayContent", cl);
-            XposedBridge.hookAllMethods(dc, "configureSurfaces", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    Object self = param.thisObject;
-                    try {
-                        Object type = XposedHelpers.callMethod(self, "getDisplayId");
-                        if (type instanceof Integer && ((Integer) type).intValue() != 0) {
-                            return;
-                        }
-                        sDisplayContent = self;
-                        Object service = XposedHelpers.getObjectField(self, "mWmService");
-                        Object lock = XposedHelpers.getObjectField(service, "mGlobalLock");
-                        Object handler = XposedHelpers.getObjectField(service, "mH");
-                        if (!(handler instanceof Handler)) {
-                            throw new IllegalStateException("WMS.mH is not a Handler");
-                        }
-                        // configureSurfaces creates a new display surface even for the same DC.
-                        // New identity invalidates deduplication after a real surface rebuild.
-                        cancelZoomAnimation(null);
-                        sZoomAnimKey = null;
-                        sZoomTarget = new ZoomTarget(HostEntry.this, self, lock, (Handler) handler);
-                        armZoomBridge(service);
-                        dispatchCurrentZoom();
-                        log("captured DisplayContent(display 0) with WM handler/global lock -> " + self);
-                    } catch (Throwable t) {
-                        sZoomTarget = null;
-                        log("capture DisplayContent failed: " + t);
-                    }
-                }
-            });
-            log("DisplayContent#configureSurfaces hooked");
-        } catch (Throwable t) {
-            log("hookSystemServer hook failed: " + t);
-            return;
-        }
+        installZoomCapture(cl);
         MiStepRecentsInput.install(cl, () -> sZoomed
                 ? new float[]{sZoomScale, sZoomOffset, sZoomOffsetX} : null);
         MiStepWallpaperScale.install(cl, () -> {
@@ -323,8 +339,11 @@ public class HostEntry implements IXposedHookLoadPackage {
                 if (target == null) return;
                 synchronized (target.globalLock) {
                     if (target != sZoomTarget || target.display != sDisplayContent) return;
-                    long now = System.currentTimeMillis();
-                    synchronized (sZoomChannels) { sZoomChannels.offer("1 0 0", now, now); }
+                    synchronized (sZoomChannels) {
+                        long now = zoomClockNow();
+                        sZoomChannels.offer("1 0 0", now, now);
+                        scheduleZoomExpiryLocked(now);
+                    }
                     target.dispatch.invalidateLastAttempt();
                     target.owner.cancelZoomAnimation(target);
                     if (!sZoomed) return;
@@ -353,8 +372,12 @@ public class HostEntry implements IXposedHookLoadPackage {
                     throw new IllegalStateException("native visibility lost authentication");
                 sUnlockPhysicalShadeGeneration = generation;
                 sUnlockPhysicalShadeUntil = android.os.SystemClock.uptimeMillis() + 1500L;
-                long issued = System.currentTimeMillis();
-                synchronized (sZoomChannels) { sZoomChannels.offer(scale + " " + y + " " + x, issued, issued); }
+                synchronized (sZoomChannels) {
+                    long issued = zoomClockNow();
+                    if (sZoomChannels.offer(scale + " " + y + " " + x, issued, issued)) {
+                        scheduleZoomExpiryLocked(issued);
+                    }
+                }
                 target.owner.cancelZoomAnimation(target);
                 if (!sLiveSwapZoomSurfaces.begin(target.display, tx))
                     throw new IllegalStateException("native visibility surface scope busy");
@@ -362,8 +385,7 @@ public class HostEntry implements IXposedHookLoadPackage {
                     target.owner.applyDisplayZoomLocked(target, scale, y, x, null, true);
                     reapplyFinalMagnification(target.display, tx);
                 } finally { sLiveSwapZoomSurfaces.finish(target.display, tx); }
-                ((android.view.SurfaceControl.Transaction) tx).addTransactionCommittedListener(
-                        action -> target.handler.post(action), () -> {
+                MiStepTransactionCommit.add(tx, action -> target.handler.post(action), () -> {
                     synchronized (target.globalLock) {
                         if (sZoomTarget != target || sUnlockPhysicalShadeGeneration != generation) return;
                         sUnlockPhysicalShadeGeneration = 0;
@@ -378,10 +400,13 @@ public class HostEntry implements IXposedHookLoadPackage {
         installNativeFreeformCoexistence(cl);
         installFixedMainRotationHooks(cl);
         installMainSystemUiRotation(cl);
+        installClipboardImeLayerPolicy(cl);
         installFixedMainTouchableCropHook(cl);
         installSideSystemBarPolicy(cl);
+        installMainStatusBarSwipe(cl);
         installWorkspaceFocus(cl);
         installWorkspaceRunningTasks(cl);
+        installLegacySideAlwaysOnTop(cl);
         // Use WM's own visual AND input-window magnification path for system input UI.
         // The target normally excludes IME and conditionally excludes the navigation bar.
         // Do not change accessibility settings or pretend that a mouse is connected.
@@ -439,10 +464,7 @@ public class HostEntry implements IXposedHookLoadPackage {
                         }
                         Object task = XposedHelpers.callMethod(p.thisObject, "getTask");
                         if (task != null
-                                && Integer.valueOf(6).equals(XposedHelpers.callMethod(
-                                        task, "getWindowingMode"))
-                                && Boolean.TRUE.equals(XposedHelpers.callMethod(
-                                        task, "isForceTranslucent"))
+                                && MiStepSideRoleChange.isSide(task)
                                 && !MiStepImePolicy.isFocusedTopWindow(p.thisObject,sDisplayContent,
                                         MiStepDesktopLaunchBridge::ownsTopTask)) {
                             p.setResult(Boolean.FALSE);
@@ -532,111 +554,227 @@ public class HostEntry implements IXposedHookLoadPackage {
             Object ctx = thread == null ? null
                     : XposedHelpers.callMethod(thread, "getSystemContext");
             sSystemContext = ctx;
+            if (ctx instanceof Context) {
+                RuntimeDiagnosticEvents.initialize((Context) ctx, true);
+                DefaultLauncher.attach((Context) ctx);
+            }
             log("system context -> " + ctx);
         } catch (Throwable t) {
             log("system context failed: " + t);
         }
         installDesktopIconLaunchBridge(cl);
-        // 文件只作备用；所有通道共享有时限的最新请求，读取失败不能撤销有效广播。
-        //   mistep-zoom 内容 "scale offsetY offsetX"（如 "0.7472 622 273"），"1 0 0" = 还原；
-        //   动画行为 "anim <scale> <offsetY> <offsetX> <durationMs>"，从当前 spec 起步。
-        // SystemUI 私有文件用 FileObserver 即时触发（宿主自己写，用于呼出动画与后续交换动画）；
-        // 250ms 轮询只作兜底，并保留 adb/root 写 /data/system/mistep-zoom 的调试通道。
-        try {
-            Thread watcher = new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    while (!Thread.currentThread().isInterrupted()) {
-                        try {
-                            java.io.File f1 = new java.io.File("/data/system/mistep-zoom");
-                            java.io.File f2 = new java.io.File(
-                                    "/data/user_de/0/com.android.systemui/files/mistep-zoom");
-                            java.io.File f = f1;
-                            if (f2.exists() && (!f1.exists()
-                                    || f2.lastModified() > f1.lastModified())) {
-                                f = f2;
-                            }
-                            readAndDispatchZoom(f);
-                            Thread.sleep(250L);
-                        } catch (InterruptedException stopped) {
-                            Thread.currentThread().interrupt();
-                            return;
-                        } catch (Throwable t) {
-                            try {
-                                Thread.sleep(2000L);
-                            } catch (InterruptedException ignored) {
-                                Thread.currentThread().interrupt();
-                                return;
-                            }
-                        }
-                    }
-                }
-            }, "mistep-zoom-watch");
-            watcher.setDaemon(true);
-            watcher.start();
-            log("ZOOM lease watcher armed; transforms only on locked WMS handler");
-        } catch (Throwable t) {
-            log("ZOOM watcher failed: " + t);
-        }
-        installZoomFileObserver();
     }
 
     private static volatile boolean sZoomBridgeArmed;
+    private static volatile boolean sPortalInputEnabled;
     private static volatile android.content.Context sWmsContext;
-    private static volatile String sLastSettingsZoom;
-    private static boolean sZoomSettingsWatcherArmed;
 
-    /** Settings.Global 通道：SystemUI 有 WRITE_SECURE_SETTINGS，system_server 读取不受文件权限影响。 */
-    private static synchronized void startZoomSettingsWatcher() {
-        if (sZoomSettingsWatcherArmed) return;
+    private void installZoomCapture(ClassLoader loader) {
         try {
-            Thread thread = new Thread(() -> {
-                while (!Thread.currentThread().isInterrupted()) {
+            Class<?> display = XposedHelpers.findClass("com.android.server.wm.DisplayContent", loader);
+            var installed = XposedBridge.hookAllMethods(display, "configureSurfaces", new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.hasThrowable()) return;
                     try {
-                        android.content.Context context = sWmsContext;
-                        if (context != null) {
-                            String value = android.provider.Settings.Global.getString(
-                                    context.getContentResolver(), "mistep_zoom");
-                            synchronized (sZoomChannels) {
-                                long now = System.currentTimeMillis();
-                                boolean accepted = sZoomChannels.offerEncoded(value, now);
-                                if (accepted && !java.util.Objects.equals(value, sLastSettingsZoom)) {
-                                    log("zoom settings received: " + value);
-                                }
-                                sLastSettingsZoom = value;
-                                dispatchCurrentZoom();
-                            }
+                        Object dc = param.thisObject;
+                        if (!Integer.valueOf(0).equals(XposedHelpers.callMethod(dc, "getDisplayId"))) return;
+                        Object service = XposedHelpers.getObjectField(dc, "mWmService");
+                        Object lock = XposedHelpers.getObjectField(service, "mGlobalLock");
+                        Handler handler = (Handler) XposedHelpers.getObjectField(service, "mH");
+                        ZoomTarget target;
+                        synchronized (lock) {
+                            // 同一个 DisplayContent 重建 Surface 后仍需重放当前缩放。
+                            target = captureZoomTarget(dc, lock, handler);
                         }
-                        Thread.sleep(200L);
-                    } catch (InterruptedException stopped) {
-                        Thread.currentThread().interrupt();
-                        return;
-                    } catch (Throwable ignored) {
-                        try { Thread.sleep(1000L); } catch (InterruptedException stopped) { Thread.currentThread().interrupt(); return; }
-                    }
+                        handler.post(() -> finishZoomCapture(service, target, "configureSurfaces"));
+                    } catch (Throwable error) { log("configureSurfaces zoom capture failed: " + error); }
                 }
-            }, "mistep-zoom-settings");
-            thread.setDaemon(true);
-            thread.start();
-            sZoomSettingsWatcherArmed = true;
-            log("zoom settings watcher armed");
+            });
+            log("DisplayContent#configureSurfaces hook count=" + installed.size());
+        } catch (Throwable error) { log("configureSurfaces zoom capture unavailable: " + error); }
+        try {
+            Class<?> service = XposedHelpers.findClass("com.android.server.wm.WindowManagerService", loader);
+            XposedBridge.hookAllMethods(service, "systemReady", new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    if (!param.hasThrowable()) queueDefaultZoomCapture(param.thisObject);
+                }
+            });
+            Class<?> manager = XposedHelpers.findClass("android.os.ServiceManager", loader);
+            Object local = XposedHelpers.callStaticMethod(manager, "checkService", Context.WINDOW_SERVICE);
+            if (service.isInstance(local)) queueDefaultZoomCapture(local);
+        } catch (Throwable error) { log("default display zoom capture hook unavailable: " + error); }
+    }
+
+    private void queueDefaultZoomCapture(Object service) {
+        try {
+            Handler handler = (Handler) XposedHelpers.getObjectField(service, "mH");
+            Object lock = XposedHelpers.getObjectField(service, "mGlobalLock");
+            handler.post(() -> {
+                ZoomTarget target = null;
+                try {
+                    synchronized (lock) {
+                        if (sZoomTarget != null) return; // 正常捕获优先。
+                        Object display = XposedHelpers.callMethod(service, "getDefaultDisplayContentLocked");
+                        if (display != null
+                                && Integer.valueOf(0).equals(XposedHelpers.callMethod(display, "getDisplayId")))
+                            target = captureZoomTarget(display, lock, handler);
+                    }
+                } catch (Throwable error) { log("default display zoom capture failed: " + error); }
+                if (target == null) {
+                    armZoomBridge(service);
+                    RuntimeDiagnosticEvents.event("ZOOM_DEFAULT_DISPLAY_UNAVAILABLE");
+                    return;
+                }
+                finishZoomCapture(service, target, "default display fallback");
+            });
+        } catch (Throwable error) { log("default display zoom capture scheduling failed: " + error); }
+    }
+
+    private ZoomTarget captureZoomTarget(Object display, Object lock, Handler handler) {
+        ZoomTarget target = new ZoomTarget(this, display, lock, handler);
+        sDisplayContent = display;
+        sZoomTarget = target;
+        return target;
+    }
+
+    private void finishZoomCapture(Object service, ZoomTarget target, String source) {
+        if (target != sZoomTarget) return;
+        cancelZoomAnimation(target);
+        sZoomAnimKey = null;
+        MiStepPortalInput.observeDisplay(target.display, target.display.getClass().getClassLoader(),
+                () -> sZoomed && sPortalInputEnabled);
+        // 注册广播、诊断和 Provider IPC 不持有 WM 全局锁。
+        armZoomBridge(service);
+        dispatchCurrentZoom();
+        RuntimeDiagnosticEvents.event("ZOOM_DEFAULT_DISPLAY_READY");
+        log("captured DisplayContent(display 0) via " + source);
+    }
+
+    private static long zoomClockNow() {
+        long now = System.currentTimeMillis();
+        if (sZoomChannels.sampleClock(now, android.os.SystemClock.elapsedRealtime()))
+            log("zoom lease clock re-anchored");
+        return now;
+    }
+
+    private static void readZoomSetting(Context context) {
+        try {
+            String value = Settings.Global.getString(context.getContentResolver(), ZOOM_SETTING);
+            synchronized (sZoomChannels) {
+                if (sZoomChannels.offerEncoded(value, zoomClockNow())) {
+                    log("zoom settings received: " + value);
+                    dispatchCurrentZoom();
+                }
+            }
         } catch (Throwable error) {
-            log("zoom settings watcher failed: " + error);
+            log("zoom settings read failed: " + error);
         }
     }
-    /** 文件通道在部分机型被 SELinux/权限挡住；再开一条 SystemUI -> system_server 的广播直投。 */
+
+    private static void refreshZoomSources(Context context, Handler handler) {
+        if (!sZoomSettingsObserved) {
+            try {
+                context.getContentResolver().registerContentObserver(Settings.Global.getUriFor(ZOOM_SETTING),
+                        false, new ContentObserver(handler) {
+                            @Override public void onChange(boolean selfChange) { readZoomSetting(context); }
+                        });
+                sZoomSettingsObserved = true;
+                log("zoom settings observer armed");
+            } catch (Throwable error) {
+                log("zoom settings observer unavailable: " + error);
+            }
+        }
+        readZoomSetting(context);
+        if (sSystemZoomObserver == null) sSystemZoomObserver = watchZoomFile(SYSTEM_ZOOM_DIR, handler);
+        watchSystemUiZoomParent(handler);
+        if (sSystemUiZoomObserver == null) sSystemUiZoomObserver = watchZoomFile(SYSTEM_UI_ZOOM_DIR, handler);
+        readAndDispatchZoom(new File(SYSTEM_ZOOM_DIR, ZOOM_FILE));
+        readAndDispatchZoom(new File(SYSTEM_UI_ZOOM_DIR, ZOOM_FILE));
+    }
+
+    /** 通过模块 Provider 把联系人会话中继端点交给 SystemUI；force=true 用于模块进程被杀后重连。 */
+    private static void registerConversationEndpoint(Context context, boolean force) {
+        if ((!force && sConversationRegistered) || context == null) return;
+        try {
+            android.os.Bundle request = new android.os.Bundle();
+            request.putBinder("endpoint", MiStepConversationShare.endpoint(context));
+            android.os.Bundle reply = context.getContentResolver().call(MiStepDragImageProvider.ROOT,
+                    "conversation_register", null, request);
+            boolean ok = MiStepPortalRelay.isAccepted(reply);
+            if (!sConversationRegistered || !ok) log("conversation share endpoint registered=" + ok);
+            sConversationRegistered = ok;
+        } catch (Throwable unavailable) {
+            sConversationRegistered = false;
+            log("conversation share endpoint unavailable: " + unavailable);
+        }
+    }
+
+    /** 解锁/重新进入工作区时补注两个端点；始终在 bridge 后台线程执行。 */
+    private static void retryBridgeRegistrations(Context context) {
+        if (context == null) return;
+        Runnable retry = () -> {
+            registerConversationEndpoint(context, true);
+            registerPasteEndpoint(context, true);
+        };
+        Handler handler = sZoomBridgeHandler;
+        if (handler != null) handler.post(retry); else retry.run();
+    }
+
+    /** 注册剪贴板直贴端点；force=true 用于解锁或模块进程重启后幂等补注。 */
+    private static void registerPasteEndpoint(Context context, boolean force) {
+        if ((!force && sPasteRegistered) || context == null) return;
+        try {
+            android.os.Bundle request = new android.os.Bundle();
+            request.putBinder("endpoint", MiStepEditorPaste.endpoint(context));
+            android.os.Bundle reply = context.getContentResolver().call(
+                    MiStepDragImageProvider.ROOT, "paste_register", null, request);
+            boolean ok = MiStepPortalRelay.isAccepted(reply);
+            if (!sPasteRegistered || !ok) log("editor paste endpoint registered=" + ok);
+            sPasteRegistered = ok;
+        } catch (Throwable unavailable) {
+            sPasteRegistered = false;
+            log("editor paste endpoint unavailable: " + unavailable);
+        }
+    }
+
+    private static Handler getOrStartZoomBridgeHandler(Context context) {
+        if (sZoomBridgeHandler != null) return sZoomBridgeHandler;
+        android.os.HandlerThread thread = new android.os.HandlerThread("mistep-zoom-bridge");
+        thread.start();
+        Handler handler = new Handler(thread.getLooper());
+        sZoomBridgeHandler = handler;
+        sRetainedWindow.setHandler(handler);
+        IntentFilter lifecycle = new IntentFilter(Intent.ACTION_USER_UNLOCKED);
+        lifecycle.addAction(Intent.ACTION_SCREEN_ON);
+        lifecycle.addAction(Intent.ACTION_TIME_CHANGED);
+        try {
+            // Leases carry wall time; recheck after sleep or clock changes without polling.
+            context.registerReceiver(new BroadcastReceiver() {
+                @Override public void onReceive(Context c, Intent intent) {
+                    if (Intent.ACTION_USER_UNLOCKED.equals(intent.getAction())) {
+                        refreshZoomSources(context, handler);
+                        retryBridgeRegistrations(context);
+                    }
+                    dispatchCurrentZoom();
+                }
+            }, lifecycle, null, handler, Context.RECEIVER_NOT_EXPORTED);
+        } catch (Throwable error) {
+            log("zoom lifecycle receiver unavailable: " + error);
+        }
+        return handler;
+    }
+
+    /** File permissions vary by ROM. Keep Settings and the privileged broadcast independent. */
     private static synchronized void armZoomBridge(Object service) {
         try {
             final Context context = (Context) XposedHelpers.getObjectField(service, "mContext");
             sWmsContext = context;
+            Handler handler = getOrStartZoomBridgeHandler(context);
+            handler.post(() -> refreshZoomSources(context, handler));
+            registerConversationEndpoint(context, false);
+            registerPasteEndpoint(context, false);
             RuntimeDiagnosticEvents.initialize(context, true);
-            startZoomSettingsWatcher();
             if (sZoomBridgeArmed) return;
-            android.os.HandlerThread thread = new android.os.HandlerThread("mistep-zoom-bridge");
-            thread.start();
-            Handler handler = new Handler(thread.getLooper());
-            sZoomBridgeHandler = handler;
-            sRetainedWindow.setHandler(handler);
             BroadcastReceiver receiver = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context c, Intent intent) {
@@ -674,6 +812,10 @@ public class HostEntry implements IXposedHookLoadPackage {
                     }
                     if (MiStepCodes.ACTION.equals(intent.getAction())) {
                         setResultCode(MiStepCodes.receive(context, service.getClass().getClassLoader(), intent));
+                        return;
+                    }
+                    if (MiStepSystemActions.DND_ACTION.equals(intent.getAction())) {
+                        MiStepSystemActions.receiveDnd(context);
                         return;
                     }
                     if (MiStepTopBack.ACTION.equals(intent.getAction())) {
@@ -745,9 +887,67 @@ public class HostEntry implements IXposedHookLoadPackage {
                         return;
                     }
                     if (MiStepDesktopLaunchBridge.ACTION.equals(intent.getAction())) {
+                        if (Build.VERSION.SDK_INT == 33 && intent.hasExtra("legacySide")) {
+                            android.os.Bundle row = intent.getBundleExtra("legacySide");
+                            if (row == null) return;
+                            Object lock = XposedHelpers.getObjectField(service, "mGlobalLock");
+                            synchronized (lock) {
+                                if (sZoomed && MiStepDesktopLaunchBridge.prepareLegacySide(service, row)) {
+                                    // 收纳预唤醒：通过精确全屏任务的透底租约配合标准 WM 可见性刷新，
+                                    // 在缩窗动画起飞前把下层真实桌面唤醒并绘制就绪。
+                                    if (row.getBoolean("collectReveal", false)) {
+                                        ensureLegacyDisplayActivitiesVisibleLocked();
+                                    }
+                                    setResultCode(-1);
+                                    handler.postDelayed(() -> {
+                                        synchronized (lock) {
+                                            boolean revealed = MiStepDesktopLaunchBridge.releaseLegacySide(
+                                                    row.getBinder("owner"), row.getBinder("request"));
+                                            if (revealed) ensureLegacyDisplayActivitiesVisibleLocked();
+                                            refreshLegacySideLeases(service);
+                                        }
+                                    }, 5050L);
+                                }
+                            }
+                            return;
+                        }
+                        if (Build.VERSION.SDK_INT == 33 && intent.hasExtra("legacySideRelease")) {
+                            android.os.Bundle row = intent.getBundleExtra("legacySideRelease");
+                            if (row == null) return;
+                            Object lock = XposedHelpers.getObjectField(service, "mGlobalLock");
+                            synchronized (lock) {
+                                boolean revealed = MiStepDesktopLaunchBridge.releaseLegacySide(
+                                        row.getBinder("owner"), row.getBinder("request"));
+                                if (revealed) ensureLegacyDisplayActivitiesVisibleLocked();
+                                refreshLegacySideLeases(service);
+                            }
+                            return;
+                        }
+                        if (Build.VERSION.SDK_INT == 33 && intent.hasExtra("legacySideLaunch")) {
+                            android.os.Bundle row = intent.getBundleExtra("legacySideLaunch");
+                            if (row == null) return;
+                            Object lock = XposedHelpers.getObjectField(service, "mGlobalLock");
+                            synchronized (lock) {
+                                if (sZoomed && MiStepDesktopLaunchBridge.prepareLegacySideLaunch(service, row)) {
+                                    setResultCode(-1);
+                                    handler.postDelayed(() -> {
+                                        synchronized (lock) {
+                                            MiStepDesktopLaunchBridge.releaseLegacySideLaunch(
+                                                    row.getBinder("owner"), row.getBinder("request"));
+                                            refreshLegacySideLeases(service);
+                                        }
+                                    }, 5050L);
+                                }
+                            }
+                            return;
+                        }
                         if (MiStepDesktopLaunchBridge.update(intent)) {
                             MiStepDesktopLaunchBridge.refreshTopInput(service);
                             try {
+                                if (Build.VERSION.SDK_INT == 33)
+                                    synchronized (XposedHelpers.getObjectField(service, "mGlobalLock")) {
+                                        refreshLegacySideLeases(service);
+                                    }
                                 if (sZoomed) synchronized (XposedHelpers.getObjectField(service, "mGlobalLock")) {
                                     MiStepTopInsets.refresh(sDisplayContent, MiStepDesktopLaunchBridge::ownsTopTask);
                                     ZoomTarget target = sZoomTarget;
@@ -760,24 +960,33 @@ public class HostEntry implements IXposedHookLoadPackage {
                         }
                         return;
                     }
+                    if (MiStepContentDrop.ACTION.equals(intent.getAction())) {
+                        MiStepContentDrop.update(intent);
+                        return;
+                    }
                     if ("com.jiusis.mistep.TRANSFER_TOUCH".equals(intent.getAction())) {
                         transferSideTouch(intent);
                         return;
                     }
                     try {
                         synchronized (sZoomChannels) {
-                            long now = System.currentTimeMillis();
+                            long now = zoomClockNow();
                             String encoded = intent.getStringExtra("request");
+                            boolean accepted;
                             if (encoded != null) {
-                                sZoomChannels.offerEncoded(encoded, now);
+                                long elapsed = intent.getLongExtra("issuedElapsed", -1L);
+                                accepted = elapsed >= 0L
+                                        ? sZoomChannels.offerBroadcast(encoded, elapsed, now,
+                                                android.os.SystemClock.elapsedRealtime())
+                                        : sZoomChannels.offerEncoded(encoded, now);
                             } else {
                                 // Preserve explicit adb diagnostics and older host senders.
                                 float scale = intent.getFloatExtra("scale", 1f);
                                 float y = intent.getFloatExtra("offsetY", 0f);
                                 float x = intent.getFloatExtra("offsetX", 0f);
-                                sZoomChannels.offer(scale + " " + y + " " + x, now, now);
+                                accepted = sZoomChannels.offer(scale + " " + y + " " + x, now, now);
                             }
-                            dispatchCurrentZoom();
+                            if (accepted) dispatchCurrentZoom();
                         }
                     } catch (Throwable error) {
                         log("zoom broadcast submit failed: " + error);
@@ -793,8 +1002,10 @@ public class HostEntry implements IXposedHookLoadPackage {
             filter.addAction(MiStepInputTrace.ACTION);
             filter.addAction(MiStepBottomReplayInput.ACTION);
             filter.addAction(MiStepDesktopLaunchBridge.ACTION);
-            filter.addAction(MiStepDesktopLaunchBridge.PREPARE_TOP);
+            filter.addAction(MiStepContentDrop.ACTION);
+                filter.addAction(MiStepDesktopLaunchBridge.PREPARE_TOP);
             filter.addAction(MiStepCodes.ACTION);
+            filter.addAction(MiStepSystemActions.DND_ACTION);
             filter.addAction(MiStepTopBack.ACTION);
             filter.addAction(MiStepWorkspaceBackdrop.ACTION);
             if (Build.VERSION.SDK_INT >= 33) {
@@ -806,6 +1017,17 @@ public class HostEntry implements IXposedHookLoadPackage {
             }
             sZoomBridgeArmed = true;
             MiStepBottomReplayInput.install(context, service.getClass().getClassLoader(), handler);
+            try {
+                Runnable refresh = () -> sPortalInputEnabled = android.provider.Settings.Global.getInt(
+                        context.getContentResolver(), MiStepAppContentSource.ACTIVE_USER_SETTING, -1) >= 0;
+                context.getContentResolver().registerContentObserver(android.provider.Settings.Global.getUriFor(
+                        MiStepAppContentSource.ACTIVE_USER_SETTING), false, new android.database.ContentObserver(handler) {
+                            @Override public void onChange(boolean selfChange) { refresh.run(); }
+                        });
+                refresh.run();
+            } catch (RuntimeException unavailable) {
+                log("portal touch setting unavailable: " + unavailable);
+            }
             log("zoom broadcast bridge armed");
         } catch (Throwable error) {
             log("zoom broadcast bridge failed: " + error);
@@ -886,6 +1108,7 @@ public class HostEntry implements IXposedHookLoadPackage {
     }
 
     private static void reapplyFinalMagnification(Object display, Object transaction, Object info) {
+        ensureMagnificationSpec(display);
         Boolean previous = sFinalMagnificationSnapshot.get();
         Object previousInfo = sMagnificationFinishInfo.get();
         sFinalMagnificationSnapshot.set(Boolean.TRUE);
@@ -897,6 +1120,28 @@ public class HostEntry implements IXposedHookLoadPackage {
             else sFinalMagnificationSnapshot.set(previous);
             if (previousInfo == null) sMagnificationFinishInfo.remove();
             else sMagnificationFinishInfo.set(previousInfo);
+        }
+    }
+
+    /**
+     * 转场重放前兜底：Shell 读到 null spec 会直接空转，这里在已持 globalLock 时补回上次缩放。
+     */
+    private static void ensureMagnificationSpec(Object display) {
+        try {
+            if (!sZoomed || display != sDisplayContent || sZoomScale <= 0f || sZoomScale >= 1f) return;
+            if (XposedHelpers.getObjectField(display, "mMagnificationSpec") != null) return;
+            ZoomTarget target = sZoomTarget;
+            if (target == null || !Thread.holdsLock(target.globalLock)) return;
+            Class<?> specType = XposedHelpers.findClass("android.view.MagnificationSpec",
+                    display.getClass().getClassLoader());
+            Object restored = XposedHelpers.newInstance(specType);
+            XposedHelpers.setFloatField(restored, "scale", sZoomScale);
+            XposedHelpers.setFloatField(restored, "offsetX", sZoomOffsetX);
+            XposedHelpers.setFloatField(restored, "offsetY", sZoomOffset);
+            XposedHelpers.setObjectField(display, "mMagnificationSpec", restored);
+            log("restored null magnification spec before transition replay");
+        } catch (Throwable unavailable) {
+            log("magnification spec restore unavailable: " + unavailable);
         }
     }
 
@@ -914,16 +1159,19 @@ public class HostEntry implements IXposedHookLoadPackage {
             ZoomCommit commit = new ZoomCommit(context, target, zoom);
             try {
                 synchronized (target.globalLock) {
-                    if (target != sZoomTarget || issued < sLiveZoomIssued) {
+                    if (target != sZoomTarget) {
                         commit.finish(false, "stale zoom target or lease"); return;
                     }
+                    long issuedElapsed;
                     synchronized (sZoomChannels) {
-                        long now = System.currentTimeMillis();
-                        if (!LiveSwapZoomProtocol.valid(generation, scale, x, y, issued, now)) {
+                        long now = zoomClockNow();
+                        issuedElapsed = android.os.SystemClock.elapsedRealtime() - (now - issued);
+                        if (!LiveSwapZoomProtocol.valid(generation, scale, x, y, issued, now)
+                                || !sZoomChannels.inCurrentClock(issued, now) || issuedElapsed < sLiveZoomIssued) {
                             commit.finish(false, "expired zoom lease"); return;
                         }
                         String command = scale + " " + y + " " + x;
-                        sZoomChannels.offer(command, issued, now);
+                        if (sZoomChannels.offer(command, issued, now)) scheduleZoomExpiryLocked(now);
                         ZoomChannelState.Request current = sZoomChannels.current(now);
                         if (current.modified > issued && !command.equals(current.command)) {
                             commit.finish(false, "superseded zoom lease"); return;
@@ -938,7 +1186,7 @@ public class HostEntry implements IXposedHookLoadPackage {
                         sUnlockPhysicalShadeUntil = android.os.SystemClock.uptimeMillis()
                                 + LiveSwapZoomProtocol.REQUEST_TIMEOUT_MS;
                     }
-                    sLiveZoomIssued = issued;
+                    sLiveZoomIssued = issuedElapsed;
                     sLiveZoomCommit = commit;
                     target.dispatch.takeOver(target, scale, y, x);
                     target.owner.cancelZoomAnimation(target);
@@ -1032,49 +1280,44 @@ public class HostEntry implements IXposedHookLoadPackage {
             }
         });
     }
-    /** watcher 与 FileObserver 共用：读文件、按租约解析、投递到 WM handler。 */
-    private static void readAndDispatchZoom(java.io.File f) {
-        String cur = "";
-        long modified = 0L;
-        Throwable readError = null;
+    private static void readAndDispatchZoom(File file) {
         try {
-            if (f != null) {
-                modified = f.lastModified();
-                if (f.exists()) {
-                    java.io.BufferedReader br = new java.io.BufferedReader(
-                            new java.io.FileReader(f));
-                    cur = br.readLine();
-                    br.close();
+            long modified = file.lastModified();
+            if (modified == 0L) return;
+            String command;
+            try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
+                command = reader.readLine();
+            }
+            synchronized (sZoomChannels) {
+                if (!sZoomChannels.offer(command, modified, zoomClockNow())) return;
+                if (!command.equals(sZoomLastSeen)) {
+                    sZoomLastSeen = command;
+                    log("zoom cmd seen: '" + command + "' modified=" + modified + " source=" + file);
                 }
+                dispatchCurrentZoom();
             }
         } catch (Throwable error) {
-            readError = error;
-            if (sZoomReadError == null || !sZoomReadError.equals(String.valueOf(error))) {
+            if (!String.valueOf(error).equals(sZoomReadError)) {
                 sZoomReadError = String.valueOf(error);
                 log("zoom read error: " + error);
             }
-            cur = "";
         }
-        if (cur == null) cur = "";
-        if (!cur.equals(sZoomLastSeen)) {
-            sZoomLastSeen = cur;
-            log("zoom cmd seen: '" + cur + "' modified=" + modified
-                    + " target=" + (sZoomTarget != null) + " readError=" + readError
-                    + " canRead=" + (f != null && f.canRead())
-                    + " perms=" + (f != null && f.exists() ? Long.toOctalString(f.length()) : "-"));
-        }
-        long now = System.currentTimeMillis();
-        synchronized (sZoomChannels) {
-            sZoomChannels.offer(cur, modified, now);
-            dispatchCurrentZoom();
-        }
+    }
+
+    private static void scheduleZoomExpiryLocked(long now) {
+        Handler handler = sZoomBridgeHandler;
+        if (handler == null) return;
+        handler.removeCallbacks(ZOOM_LEASE_EXPIRY);
+        long delay = sZoomChannels.expiryDelayMillis(now);
+        if (delay > 0L) handler.postDelayed(ZOOM_LEASE_EXPIRY, delay);
     }
 
     /** Replay on target creation and restore only when the shared host lease expires. */
     private static void dispatchCurrentZoom() {
         synchronized (sZoomChannels) {
-            long now = System.currentTimeMillis();
+            long now = zoomClockNow();
             ZoomChannelState.Request selected = sZoomChannels.current(now);
+            scheduleZoomExpiryLocked(now);
             ZoomTarget target = sZoomTarget;
             if (target == null) {
                 if (!selected.command.equals(sZoomLastTargetNull)) {
@@ -1084,16 +1327,40 @@ public class HostEntry implements IXposedHookLoadPackage {
                 return;
             }
             ZoomAnimCommand.Plan anim = ZoomAnimCommand.parse(selected.command,
-                    selected.modified, sZoomWatcherStarted, now);
+                    selected.modified, 0L, now);
             if (anim != null) {
                 target.submitAnim(anim, selected.animationKey);
             } else {
                 float[] request = ZoomCommand.read(selected.command,
-                        selected.modified, sZoomWatcherStarted, now);
+                        selected.modified, 0L, now);
                 if (!selected.command.equals(sZoomLastDispatched)) {
                     sZoomLastDispatched = selected.command;
                     log("zoom dispatch " + java.util.Arrays.toString(request)
                             + " from leased request '" + selected.command + "'");
+                }
+                if (sZoomed && target.display == sDisplayContent
+                        && request[0] > 0f && request[0] < 1f) {
+                    // 不新加锁：只读一次真实 spec，判断是否已被外部抹空/漂移。
+                    boolean nullSpec = true;
+                    float actualScale = 1f, actualX = 0f, actualY = 0f;
+                    try {
+                        Object actual = XposedHelpers.getObjectField(target.display,
+                                "mMagnificationSpec");
+                        if (actual != null) {
+                            nullSpec = false;
+                            actualScale = XposedHelpers.getFloatField(actual, "scale");
+                            actualX = XposedHelpers.getFloatField(actual, "offsetX");
+                            actualY = XposedHelpers.getFloatField(actual, "offsetY");
+                        }
+                    } catch (Throwable unreadable) {
+                        nullSpec = true;
+                    }
+                    // 注意：request 顺序为 [scale, offsetY, offsetX]，specDrifted 顺序为 (scale, x, y)。
+                    if (ExternalMagnificationGuardPolicy.specDrifted(true, request[0], request[2],
+                            request[1], nullSpec, actualScale, actualX, actualY)) {
+                        target.dispatch.invalidateLastAttempt();
+                        log("detected magnification drift; forcing zoom re-apply");
+                    }
                 }
                 target.dispatch.submit(target, request[0], request[1], request[2]);
             }
@@ -1125,8 +1392,8 @@ public class HostEntry implements IXposedHookLoadPackage {
                             Object start = p.args[3];
                             if (nativeTask == null || !sNativeFreeformStart.begin(target.display, start)) return;
                             try {
-                                ((android.view.SurfaceControl.Transaction) start).addTransactionCommittedListener(
-                                        command -> target.handler.post(command), () -> finishNativeFreeformStart(target, start));
+                                MiStepTransactionCommit.add(start, command -> target.handler.post(command),
+                                        () -> finishNativeFreeformStart(target, start));
                                 if (!NativeFreeformHandoff.markNativePrepared(nativeTask))
                                     throw new IllegalStateException("native return source identity changed");
                                 reapplyFinalMagnification(target.display, start);
@@ -1152,7 +1419,7 @@ public class HostEntry implements IXposedHookLoadPackage {
                             try {
                                 android.view.SurfaceControl.Transaction tx =
                                         (android.view.SurfaceControl.Transaction) start;
-                                tx.addTransactionCommittedListener(command -> target.handler.post(command),
+                                MiStepTransactionCommit.add(tx, command -> target.handler.post(command),
                                         () -> finishNativeFreeformStart(target, start));
                                 if (!NativeFreeformHandoff.markPrepared(task))
                                     throw new IllegalStateException("native fullscreen source identity changed");
@@ -1316,14 +1583,16 @@ public class HostEntry implements IXposedHookLoadPackage {
             Object app = sMiStepFixedRotationApp;
             if (app != null && !sTaskRotations.containsKey(app)) app = null;
             publishMainUiConfiguration(app);
-            if (MiStepTopRotation.phone(sDisplayContent) && MiStepImeViewport.imeWindow(window)) {
+            boolean phone = MiStepTopRotation.phone(sDisplayContent);
+            if (phone && MiStepImeViewport.imeWindow(window)) {
                 Object imeOwner = sMainSystemUiRotation.updatePhoneIme(window, sDisplayContent,
                         this::ownsTaskRotationTransform, w -> MiStepImePolicy.isFocusedTopWindow(
                                 w, sDisplayContent, MiStepDesktopLaunchBridge::ownsTopTask), HostEntry::log);
                 sMainImeProcessConfiguration.update(window, sDisplayContent, imeOwner, HostEntry::log);
                 return;
             }
-            sMainSystemUiRotation.update(window, sDisplayContent, app, HostEntry::log);
+            sMainSystemUiRotation.update(window, sDisplayContent, app,
+                    phone && android.os.Build.VERSION.SDK_INT <= 34, HostEntry::log);
             Object imeApp = sInteractiveImeViewport.update(window, sDisplayContent,
                     MiStepDesktopLaunchBridge::ownsTopTask, HostEntry::log);
             sMainStatusBarClip.update(window, sDisplayContent, HostEntry::log);
@@ -1389,6 +1658,7 @@ public class HostEntry implements IXposedHookLoadPackage {
                     catch (Throwable error) { log("side role change observation unavailable: " + error); }
                 }
                 @Override protected void afterHookedMethod(MethodHookParam p) {
+                    if (p.args.length > 0) reconcileLegacySideAlwaysOnTop(p.args[0]);
                     MiStepSideRoleChange.exit(p.getObjectExtra("mistep.sideRole"));
                 }
             });
@@ -1440,11 +1710,68 @@ public class HostEntry implements IXposedHookLoadPackage {
         } catch (Throwable error) { log("main system UI rotation hooks unavailable: " + error); }
     }
 
+    private void installClipboardImeLayerPolicy(ClassLoader cl) {
+        if (android.os.Build.VERSION.SDK_INT > 34) return;
+        try {
+            Class<?> window = XposedHelpers.findClass("com.android.server.wm.WindowState", cl);
+            XposedHelpers.findAndHookMethod(window, "needsRelativeLayeringToIme", new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam p) {
+                    ZoomTarget target = sZoomTarget;
+                    if (p.hasThrowable() || !Boolean.TRUE.equals(p.getResult()) || !sZoomed
+                            || target == null || target.display != sDisplayContent || sKeyguardZoom.blocked()
+                            || !Thread.holdsLock(target.globalLock)) return;
+                    try {
+                        WindowManager.LayoutParams attrs = (WindowManager.LayoutParams)
+                                XposedHelpers.getObjectField(p.thisObject, "mAttrs");
+                        // SDK 34 的 IME 相对层会把内容面板放到状态栏和副格宿主下方，保留原生绝对层级。
+                        if (attrs.type == MiStepWindowLayers.SYSTEM_UI_DIALOG
+                                && MiStepWindowIdentity.ownsOverlay(p.thisObject, target.display, "MiStepClipboard"))
+                            p.setResult(false);
+                    } catch (Throwable unavailable) { /* Keep the native result if ownership is uncertain. */ }
+                }
+            });
+            log("SDK 34 clipboard dialog preserves native absolute layer");
+        } catch (Throwable unavailable) {
+            log("clipboard IME layer policy unavailable: " + unavailable);
+        }
+    }
+
     private void installMagnificationSurfaceTracking(ClassLoader cl) {
         try {
             Class<?> container = XposedHelpers.findClass("com.android.server.wm.WindowContainer", cl);
             Class<?> transaction = XposedHelpers.findClass("android.view.SurfaceControl$Transaction", cl);
             Class<?> spec = XposedHelpers.findClass("android.view.MagnificationSpec", cl);
+            // 无障碍服务绑定/截图会调用单参版本把 Display 0 重置成 1.0/null，必须拦下；独立 try/catch 防影响下方钩子。
+            try {
+                Class<?> displayContent = XposedHelpers.findClass(
+                        "com.android.server.wm.DisplayContent", cl);
+                XposedHelpers.findAndHookMethod(displayContent, "applyMagnificationSpec", spec,
+                        new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        Object incoming = p.args[0];
+                        boolean nullSpec = incoming == null;
+                        float scale = 1f;
+                        if (!nullSpec) try {
+                            scale = XposedHelpers.getFloatField(incoming, "scale");
+                        } catch (Throwable unreadable) {
+                            scale = 1f;
+                        }
+                        if (!ExternalMagnificationGuardPolicy.shouldBlockExternalReset(sZoomed,
+                                p.thisObject == sDisplayContent,
+                                Boolean.TRUE.equals(sApplyingOwnMagnificationSpec.get()), nullSpec, scale))
+                            return;
+                        p.setResult(null);
+                        long now = System.currentTimeMillis();
+                        if (now - sExternalResetLogAt >= 5_000L) {
+                            sExternalResetLogAt = now;
+                            log("blocked external magnification reset while workspace active");
+                        }
+                    }
+                });
+                log("external magnification reset guard armed");
+            } catch (Throwable unavailable) {
+                log("external magnification reset guard unavailable: " + unavailable);
+            }
             XposedHelpers.findAndHookMethod(container, "applyMagnificationSpec", transaction,
                     spec, new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam p) {
@@ -1606,30 +1933,48 @@ public class HostEntry implements IXposedHookLoadPackage {
         return restored;
     }
 
-    /** 宿主写 SystemUI 私有文件时立即处理，避免 250ms 轮询造成的桥/缩放不同帧。 */
-    private static void installZoomFileObserver() {
+    private static FileObserver watchZoomFile(File dir, Handler handler) {
         try {
-            final java.io.File dir =
-                    new java.io.File("/data/user_de/0/com.android.systemui/files");
-            if (!dir.isDirectory()) {
-                log("zoom FileObserver skipped: no SystemUI files dir");
-                return;
-            }
-            android.os.FileObserver observer = new android.os.FileObserver(dir,
-                    android.os.FileObserver.CLOSE_WRITE
-                            | android.os.FileObserver.MOVED_TO
-                            | android.os.FileObserver.CREATE) {
-                @Override
-                public void onEvent(int event, String path) {
-                    if (path == null || !path.endsWith("mistep-zoom")) return;
-                    readAndDispatchZoom(new java.io.File(dir, "mistep-zoom"));
+            if (!dir.isDirectory()) return null;
+            File zoom = new File(dir, ZOOM_FILE);
+            // AtomicFile can rename before SystemUI grants the final file read permission.
+            FileObserver observer = new FileObserver(dir, FileObserver.CLOSE_WRITE
+                    | FileObserver.MOVED_TO | FileObserver.ATTRIB) {
+                @Override public void onEvent(int event, String path) {
+                    if (ZOOM_FILE.equals(path)) handler.post(() -> readAndDispatchZoom(zoom));
                 }
             };
             observer.startWatching();
-            sZoomFileObserver = observer;
-            log("zoom FileObserver armed on SystemUI files dir");
+            log("zoom file observer requested: " + dir);
+            return observer;
         } catch (Throwable t) {
-            log("zoom FileObserver failed: " + t);
+            log("zoom file observer unavailable: " + dir + ": " + t);
+            return null;
+        }
+    }
+
+    private static void watchSystemUiZoomParent(Handler handler) {
+        if (sSystemUiZoomParentObserver != null) return;
+        try {
+            File parent = SYSTEM_UI_ZOOM_DIR.getParentFile();
+            if (parent == null || !parent.isDirectory()) return;
+            FileObserver observer = new FileObserver(parent, FileObserver.CREATE | FileObserver.MOVED_TO
+                    | FileObserver.DELETE | FileObserver.MOVED_FROM) {
+                @Override public void onEvent(int event, String path) {
+                    if (!SYSTEM_UI_ZOOM_DIR.getName().equals(path)) return;
+                    handler.post(() -> {
+                        if (sSystemUiZoomObserver != null) sSystemUiZoomObserver.stopWatching();
+                        sSystemUiZoomObserver = watchZoomFile(SYSTEM_UI_ZOOM_DIR, handler);
+                        if (sSystemUiZoomObserver != null) {
+                            readAndDispatchZoom(new File(SYSTEM_UI_ZOOM_DIR, ZOOM_FILE));
+                        }
+                    });
+                }
+            };
+            observer.startWatching();
+            sSystemUiZoomParentObserver = observer;
+        } catch (Throwable error) {
+            log("zoom parent directory observer unavailable: " + error);
         }
     }
 
@@ -1641,12 +1986,15 @@ public class HostEntry implements IXposedHookLoadPackage {
                 return;
             }
             Class<?> follow = XposedHelpers.findClass("com.android.server.wm.BarFollowAnimationImpl", cl);
-            XposedBridge.hookAllMethods(follow, "onTaskInfoChanedForCaptionBar", new XC_MethodHook() {
+            // ROM 私有方法名存在 oT 拼写漂移（Chaned/Changed），两种拼写都接，避免 R8 或 OTA 改名后失联。
+            XC_MethodHook caption = new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam p) {
                     if (p.hasThrowable() || p.args.length != 1) return;
                     topSystemBarsChanged(XposedHelpers.getObjectField(p.thisObject, "mStatusBarController"), p.args[0]);
                 }
-            });
+            };
+            XposedBridge.hookAllMethods(follow, "onTaskInfoChanedForCaptionBar", caption);
+            XposedBridge.hookAllMethods(follow, "onTaskInfoChangedForCaptionBar", caption);
             XposedBridge.hookAllMethods(controller, "resetStatusBarState", new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam p) {
                     if (!p.hasThrowable()) topSystemBarsChanged(p.thisObject,
@@ -1975,6 +2323,104 @@ public class HostEntry implements IXposedHookLoadPackage {
     }
 
     /** Root-task bounds remain in display orientation while our main token is rotated. */
+    private void installMainStatusBarSwipe(ClassLoader cl) {
+        try {
+            Class<?> gestures = XposedHelpers.findClass(
+                    "com.android.server.wm.SystemGesturesPointerEventListener", cl);
+            int none = XposedHelpers.getStaticIntField(gestures, "SWIPE_NONE");
+            int top = XposedHelpers.getStaticIntField(gestures, "SWIPE_FROM_TOP");
+            long timeout = XposedHelpers.getStaticLongField(gestures, "SWIPE_TIMEOUT_MS");
+            // HyperOS 4 dispatches its real transient-bar callback with the hit coordinates.
+            Method detector = XposedHelpers.findMethodExactIfExists(gestures, "detectSwipe",
+                    android.view.MotionEvent.class, float[].class);
+            final boolean reportsHit = detector != null;
+            if (!reportsHit) detector = XposedHelpers.findMethodExact(gestures, "detectSwipe",
+                    android.view.MotionEvent.class);
+            java.util.concurrent.atomic.AtomicBoolean warned = new java.util.concurrent.atomic.AtomicBoolean();
+            XposedBridge.hookMethod(detector, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam p) {
+                    ZoomTarget target = sZoomTarget;
+                    if (!sZoomed || target == null || sKeyguardZoom.blocked()
+                            || p.hasThrowable() || !(p.getResult() instanceof Integer result)
+                            || (result != none && result != top)) return;
+                    android.view.MotionEvent move = (android.view.MotionEvent) p.args[0];
+                    if (!move.isFromSource(android.view.InputDevice.SOURCE_TOUCHSCREEN)
+                            || move.getPointerCount() != 1) return;
+                    try {
+                        Object listener = p.thisObject;
+                        if (XposedHelpers.getIntField(listener, "mDownPointers") != 1
+                                || ((int[]) XposedHelpers.getObjectField(listener, "mDownPointerId"))[0]
+                                        != move.getPointerId(0)) return;
+                        float downY = ((float[]) XposedHelpers.getObjectField(listener, "mDownY"))[0];
+                        Rect start = (Rect) XposedHelpers.getObjectField(listener, "mSwipeStartThreshold");
+                        synchronized (target.globalLock) {
+                            if (!sZoomed || target != sZoomTarget || target.display != sDisplayContent
+                                    || sKeyguardZoom.blocked()) return;
+                            // Only override the native top result that would reveal the projected bars.
+                            if (result == top) {
+                                if (MainStatusBarSwipe.startsAboveMain(sZoomOffset, start.top, downY)
+                                        && immersiveMainOwnsStatusBar(target.display, listener))
+                                    p.setResult(none);
+                                return;
+                            }
+                            // These offsets are published under this lock after WMS applies the spec.
+                            if (downY < sZoomOffset || downY > sZoomOffset + start.top * sZoomScale) return;
+                            float downX = ((float[]) XposedHelpers.getObjectField(listener, "mDownX"))[0];
+                            long downTime = ((long[]) XposedHelpers.getObjectField(listener, "mDownTime"))[0];
+                            int distance = XposedHelpers.getIntField(listener, "mSwipeDistanceThreshold");
+                            Rect bounds = (Rect) XposedHelpers.callMethod(target.display, "getBounds");
+                            int history = move.getHistorySize();
+                            for (int i = 0; i <= history; i++) {
+                                float x = i == history ? move.getX() : move.getHistoricalX(i);
+                                float y = i == history ? move.getY() : move.getHistoricalY(i);
+                                long time = i == history ? move.getEventTime() : move.getHistoricalEventTime(i);
+                                if (!MainStatusBarSwipe.matches(sZoomOffsetX, sZoomOffset, sZoomScale,
+                                        bounds.width(), start.top, distance, downX, downY, x, y,
+                                        time - downTime, timeout)) continue;
+                                if (immersiveMainOwnsStatusBar(target.display, listener)) {
+                                    if (reportsHit) {
+                                        float[] out = (float[]) p.args[1];
+                                        if (out == null || out.length < 2) return;
+                                        out[0] = x;
+                                        out[1] = y;
+                                    }
+                                    // Continue through the ROM's own onSwipeFromTop / transient insets.
+                                    p.setResult(top);
+                                    log("main edge swipe routed to native transient bars");
+                                }
+                                return;
+                            }
+                        }
+                    } catch (Throwable failure) {
+                        if (warned.compareAndSet(false, true))
+                            log("main status bar swipe unavailable: " + failure);
+                    }
+                }
+            });
+            log("main status bar swipe hook installed hitCoordinates=" + reportsHit);
+        } catch (Throwable unavailable) { log("main status bar swipe hook unavailable: " + unavailable); }
+    }
+
+    private static boolean immersiveMainOwnsStatusBar(Object display, Object listener) {
+        Object policy = XposedHelpers.callMethod(display, "getDisplayPolicy");
+        if (listener != XposedHelpers.getObjectField(policy, "mSystemGestures")) return false;
+        Object focus = XposedHelpers.getObjectField(display, "mCurrentFocus");
+        if (focus == null) return false;
+        Object task = XposedHelpers.callMethod(focus, "getTask");
+        if (task == null || !Integer.valueOf(1).equals(
+                XposedHelpers.callMethod(task, "getWindowingMode"))) return false;
+        int statusType = android.view.WindowInsets.Type.statusBars();
+        if (((Integer) XposedHelpers.callMethod(focus, "getRequestedVisibleTypes") & statusType) != 0)
+            return false;
+        Object host = XposedHelpers.getObjectField(policy, "mTopGestureHost");
+        if (host == null) return false;
+        Object provider = XposedHelpers.callMethod(host, "getControllableInsetProvider");
+        if (provider == null) return false;
+        Object source = XposedHelpers.callMethod(provider, "getSource");
+        return Integer.valueOf(statusType).equals(XposedHelpers.callMethod(source, "getType"))
+                && Boolean.FALSE.equals(XposedHelpers.callMethod(source, "isVisible"));
+    }
+
     private void installFixedMainTouchableCropHook(ClassLoader cl) {
         try {
             Class<?> window = XposedHelpers.findClass("com.android.server.wm.WindowState", cl);
@@ -2210,8 +2656,7 @@ public class HostEntry implements IXposedHookLoadPackage {
 
     private RotationResolution resolveTaskRotationLocked(Object display, Object activity,
             Object task, int windowingMode, String source) throws Throwable {
-        int overrideOrientation = (Integer) XposedHelpers.callMethod(
-                activity, "getOverrideOrientation");
+        int overrideOrientation = activityOrientationRequest(activity);
         TaskWindowState state = sTaskWindowStates.get(task);
         if (state == null) {
             captureTaskWindowState(display, activity, source + " initial");
@@ -2435,7 +2880,7 @@ public class HostEntry implements IXposedHookLoadPackage {
         if (!isLiveTopPageLocked(activity, task)
                 || !sTopRotationBounds.get(activity).equals(XposedHelpers.callMethod(task, "getBounds"))
                 || MiStepRotationAnimation.inTransition(activity)) return;
-        Object leash = XposedHelpers.callMethod(activity, "getFixedRotationLeash");
+        Object leash = MiStepRotationAnimation.fixedRotationLeash(activity);
         if (leash == null || !Boolean.TRUE.equals(XposedHelpers.callMethod(leash, "isValid"))) return;
         Object window = XposedHelpers.callMethod(activity, "findMainWindow", false);
         if (window == null || !Boolean.TRUE.equals(XposedHelpers.callMethod(window, "isDrawn"))) return;
@@ -2641,7 +3086,7 @@ public class HostEntry implements IXposedHookLoadPackage {
     private void captureTaskWindowState(Object display, Object activity, String source) {
         if (activity == null) return;
         try {
-            int request = (Integer) XposedHelpers.callMethod(activity, "getOverrideOrientation");
+            int request = activityOrientationRequest(activity);
             Object configuration = XposedHelpers.callMethod(activity, "getConfiguration");
             int orientation = XposedHelpers.getIntField(configuration, "orientation");
             Object displayRotation = XposedHelpers.getObjectField(display, "mDisplayRotation");
@@ -2896,14 +3341,7 @@ public class HostEntry implements IXposedHookLoadPackage {
     }
 
     private static boolean isMiStepSideTask(Object task) {
-        try {
-            return Integer.valueOf(6).equals(XposedHelpers.callMethod(
-                            task, "getWindowingMode"))
-                    && Boolean.TRUE.equals(XposedHelpers.callMethod(
-                            task, "isForceTranslucent"));
-        } catch (Throwable error) {
-            return false;
-        }
+        return MiStepSideRoleChange.isSide(task);
     }
 
     private static final ThreadLocal<Boolean> sReadingWorkspaceFocus = new ThreadLocal<>();
@@ -2914,47 +3352,84 @@ public class HostEntry implements IXposedHookLoadPackage {
         try {
             Class<?> running = XposedHelpers.findClass("com.android.server.wm.RunningTasks", cl);
             Class<?> taskClass = XposedHelpers.findClass("com.android.server.wm.Task", cl);
-            // The ROM passes the original caller at argument 5, before clearing Binder identity.
+            final java.util.concurrent.atomic.AtomicBoolean acceptHooked =
+                    new java.util.concurrent.atomic.AtomicBoolean();
             for (java.lang.reflect.Method method : running.getDeclaredMethods()) {
-                if (!method.getName().equals("getTasks") || method.getParameterCount() != 7
-                        || method.getParameterTypes()[5] != int.class) continue;
+                if (!method.getName().equals("getTasks")
+                        || (method.getParameterCount() != 6 && method.getParameterCount() != 7))
+                    continue;
+                final int callingUidIndex = method.getParameterCount() == 7 ? 5 : 4;
+                if (method.getParameterTypes()[callingUidIndex] != int.class) continue;
                 XposedBridge.hookMethod(method, new XC_MethodHook() {
                     @Override protected void beforeHookedMethod(MethodHookParam p) {
                         p.setObjectExtra("mistepPreviousTaskQuery", sWorkspaceLauncherTaskQuery.get());
+                        p.setObjectExtra("mistepRunningTasksMax", p.args[0]);
                         boolean launcher = false;
                         try {
                             Context context = (Context) sSystemContext;
                             String[] packages = context == null ? null : context.getPackageManager()
-                                    .getPackagesForUid((Integer) p.args[5]);
-                            launcher = packages != null
-                                    && java.util.Arrays.asList(packages).contains("com.miui.home");
+                                    .getPackagesForUid((Integer) p.args[callingUidIndex]);
+                            launcher = HomePackages.isHome(packages);
                         } catch (Throwable unavailable) { /* Preserve native queries on lookup failure. */ }
                         sWorkspaceLauncherTaskQuery.set(sZoomed && launcher);
+                        if (launcher && !acceptHooked.get())
+                            p.args[0] = Math.max(((Integer) p.args[0]), 256);
                     }
                     @Override protected void afterHookedMethod(MethodHookParam p) {
+                        Object queryResult = null;
+                        try { queryResult = XposedHelpers.callMethod(p, "getResult"); }
+                        catch (Throwable unavailable) {
+                            try { queryResult = XposedHelpers.getObjectField(p, "result"); }
+                            catch (Throwable ignored) { }
+                        }
+                        if (Boolean.TRUE.equals(sWorkspaceLauncherTaskQuery.get())
+                                && !acceptHooked.get() && queryResult instanceof java.util.List<?>) {
+                            int max = Math.max(0, (Integer) p.getObjectExtra("mistepRunningTasksMax"));
+                            java.util.ArrayList<Object> filtered = new java.util.ArrayList<>();
+                            for (Object task : (java.util.List<?>) queryResult) {
+                                try {
+                                    if (XposedHelpers.callMethod(task, "getDisplayContent") != sDisplayContent) {
+                                        filtered.add(task);
+                                        continue;
+                                    }
+                                    Object lease = MiStepDesktopLaunchBridge.runningTaskLease(task);
+                                    if (lease == null || !MiStepDesktopLaunchBridge.recentsLeaseAlive(lease)
+                                            || MiStepImePolicy.isFocusedTopTask(task, sDisplayContent,
+                                            MiStepDesktopLaunchBridge::ownsTopTask))
+                                        filtered.add(task);
+                                } catch (Throwable unavailable) {
+                                    filtered.add(task);
+                                }
+                            }
+                            if (filtered.size() > max) filtered.subList(max, filtered.size()).clear();
+                            p.setResult(filtered);
+                        }
                         Boolean previous = (Boolean) p.getObjectExtra("mistepPreviousTaskQuery");
                         if (previous == null) sWorkspaceLauncherTaskQuery.remove();
                         else sWorkspaceLauncherTaskQuery.set(previous);
                     }
                 });
             }
-            XposedHelpers.findAndHookMethod(running, "accept", taskClass, new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
-                    if (!sZoomed || !Boolean.TRUE.equals(sWorkspaceLauncherTaskQuery.get())) return;
-                    try {
-                        Object task = p.args[0];
-                        if (XposedHelpers.callMethod(task, "getDisplayContent") != sDisplayContent) return;
-                        Object lease = MiStepDesktopLaunchBridge.runningTaskLease(task);
-                        // Launcher also queries this list at native Back DOWN. Hiding the focused
-                        // TOP makes it classify the underlying Home and cancel the gesture.
-                        if (lease != null && MiStepDesktopLaunchBridge.recentsLeaseAlive(lease)
-                                && !MiStepImePolicy.isFocusedTopTask(task, sDisplayContent,
-                                        MiStepDesktopLaunchBridge::ownsTopTask))
-                            p.setResult(null);
-                    } catch (Throwable unavailable) { /* An uncertain task remains a native candidate. */ }
-                }
-            });
-            log("workspace Launcher running-task scan skips passive leases and retains native-focused TOP before maxNum");
+            try {
+                XposedHelpers.findAndHookMethod(running, "accept", taskClass, new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        if (!sZoomed || !Boolean.TRUE.equals(sWorkspaceLauncherTaskQuery.get())) return;
+                        try {
+                            Object task = p.args[0];
+                            if (XposedHelpers.callMethod(task, "getDisplayContent") != sDisplayContent) return;
+                            Object lease = MiStepDesktopLaunchBridge.runningTaskLease(task);
+                            if (lease != null && MiStepDesktopLaunchBridge.recentsLeaseAlive(lease)
+                                    && !MiStepImePolicy.isFocusedTopTask(task, sDisplayContent,
+                                            MiStepDesktopLaunchBridge::ownsTopTask))
+                                p.setResult(null);
+                        } catch (Throwable unavailable) { /* An uncertain task remains a native candidate. */ }
+                    }
+                });
+                acceptHooked.set(true);
+            } catch (Throwable unavailable) {
+                log("RunningTasks.accept absent; using getTasks post-filter");
+            }
+            log("workspace Launcher running-task scan supports 6/7 args and exact lease filtering");
         } catch (Throwable unavailable) { log("workspace running-task hook unavailable: " + unavailable); }
         try {
             Class<?> vendor = XposedHelpers.findClass(
@@ -2967,8 +3442,7 @@ public class HostEntry implements IXposedHookLoadPackage {
                         Context context = (Context) sSystemContext;
                         String[] packages = context == null ? null : context.getPackageManager()
                                 .getPackagesForUid(Binder.getCallingUid());
-                        if (packages == null || !java.util.Arrays.asList(packages)
-                                .contains("com.miui.home")) return;
+                        if (!HomePackages.isHome(packages)) return;
                         // OS3's shared task cache bypasses RunningTasks.accept and truncates first.
                         // Native traversal preserves caller permissions and our exact lease filter.
                         Object atms = XposedHelpers.getObjectField(p.thisObject, "mAtmService");
@@ -2980,6 +3454,107 @@ public class HostEntry implements IXposedHookLoadPackage {
             });
             log("workspace Launcher cached-task query uses native filtered default-display traversal");
         } catch (Throwable unavailable) { log("workspace cached-task hook unavailable: " + unavailable); }
+    }
+
+    /**
+     * Android 13 has no Task.isForceTranslucent/WCT role bit. Keep the exact
+     * MiStep lease-backed mode6 roots above the fullscreen root in WM's own
+     * visibility traversal, and restore the native flag when that lease ends.
+     */
+    private void installLegacySideAlwaysOnTop(ClassLoader cl) {
+        if (Build.VERSION.SDK_INT != 33) return;
+        try {
+            Class<?> task = XposedHelpers.findClass("com.android.server.wm.Task", cl);
+            if (ShellCompat.hasMethod(task, "isForceTranslucent", 0)) return;
+            XC_MethodHook reconcile = new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam p) {
+                    reconcileLegacySideAlwaysOnTop(p.thisObject);
+                }
+            };
+            XposedBridge.hookAllMethods(task, "setWindowingMode", reconcile);
+            Class<?> fragment = XposedHelpers.findClass("com.android.server.wm.TaskFragment", cl);
+            Class<?> activity = XposedHelpers.findClass("com.android.server.wm.ActivityRecord", cl);
+            XposedHelpers.findAndHookMethod(fragment, "isTranslucent", activity, new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    try {
+                        // 1) mode-6 副任务采用全屏逻辑边界时须对下层主区透光，避免遮挡主任务；
+                        // 2) 收纳动画期间对持有精确 collectReveal 租约的全屏任务临时透光，使下层真实桌面提前 visible=true 并绘制。
+                        if (task.isInstance(p.thisObject) && (MiStepSideRoleChange.isSide(p.thisObject)
+                                || MiStepDesktopLaunchBridge.isLegacyCollectReveal(p.thisObject)))
+                            p.setResult(Boolean.TRUE);
+                    } catch (Throwable unavailable) { /* Retain native visibility on uncertainty. */ }
+                }
+            });
+            log("MIUI 14 lease-backed side visibility/always-on-top policy installed");
+        } catch (Throwable unavailable) {
+            log("MIUI 14 side always-on-top policy unavailable: " + unavailable);
+        }
+    }
+
+    private static void reconcileLegacySideAlwaysOnTop(Object task) {
+        if (task == null || Boolean.TRUE.equals(sAdjustingLegacyAlwaysOnTop.get())) return;
+        try {
+            boolean side = MiStepSideRoleChange.isSide(task);
+            if (!side && !MiStepLegacySideVisibility.isTracked(task)) return;
+            sAdjustingLegacyAlwaysOnTop.set(true);
+            MiStepLegacySideVisibility.reconcile(task, side);
+        } catch (Throwable unavailable) {
+            log("MIUI 14 side always-on-top reconcile skipped: " + unavailable);
+        } finally {
+            sAdjustingLegacyAlwaysOnTop.remove();
+        }
+    }
+
+    private static void refreshLegacySideLeases(Object service) {
+        for (Object task : MiStepLegacySideVisibility.trackedTasks())
+            reconcileLegacySideAlwaysOnTop(task);
+        for (Object task : MiStepDesktopLaunchBridge.currentLegacySideTasks(service.getClass().getClassLoader()))
+            reconcileLegacySideAlwaysOnTop(task);
+    }
+
+    private static volatile java.lang.reflect.Method sEnsureActivitiesVisibleMethod;
+
+    /** 在 mGlobalLock 内显式反射调用 V9.18 已核对的 DisplayContent.ensureActivitiesVisible(ActivityRecord, int, boolean, boolean)，
+     *  避免 XposedHelpers.callMethod 遇到 null 实参抛出 NoSuchMethodError。 */
+    private static void ensureLegacyDisplayActivitiesVisibleLocked() {
+        Object display = sDisplayContent;
+        if (display == null) return;
+        try {
+            java.lang.reflect.Method method = sEnsureActivitiesVisibleMethod;
+            if (method == null) {
+                ClassLoader cl = display.getClass().getClassLoader();
+                Class<?> activityRecord = Class.forName("com.android.server.wm.ActivityRecord", false, cl);
+                for (Class<?> c = display.getClass(); c != null && method == null; c = c.getSuperclass()) {
+                    try {
+                        method = c.getDeclaredMethod("ensureActivitiesVisible",
+                                activityRecord, int.class, boolean.class, boolean.class);
+                    } catch (NoSuchMethodException ignored) { }
+                }
+                if (method == null) {
+                    log("legacy collect reveal ensureActivitiesVisible method missing");
+                    return;
+                }
+                method.setAccessible(true);
+                sEnsureActivitiesVisibleMethod = method;
+            }
+            method.invoke(display, null, 0, Boolean.FALSE, Boolean.TRUE);
+            Object wm = XposedHelpers.getObjectField(display, "mWmService");
+            if (wm != null) {
+                Object placer = XposedHelpers.getObjectField(wm, "mWindowPlacerLocked");
+                if (placer != null) XposedHelpers.callMethod(placer, "performSurfacePlacement");
+            }
+            log("legacy sync handoff collectReveal refreshed visibility");
+        } catch (Throwable unavailable) {
+            log("legacy sync handoff collectReveal failed: " + unavailable);
+        }
+    }
+
+    private static int activityOrientationRequest(Object activity) {
+        try { return (Integer) XposedHelpers.callMethod(activity, "getOverrideOrientation"); }
+        catch (NoSuchMethodError missing) {
+            if (Build.VERSION.SDK_INT != 33) throw missing;
+            return (Integer) XposedHelpers.callMethod(activity, "getRequestedOrientation");
+        }
     }
 
     private void installWorkspaceWindowFocus(ClassLoader cl) {
@@ -3062,7 +3637,7 @@ public class HostEntry implements IXposedHookLoadPackage {
                                 && candidates.getAndDecrement()>0) {
                             Object lease=MiStepDesktopLaunchBridge.recentsLease(observedTask);
                             log("workspace focus candidate "+p.thisObject+" bounds="+XposedHelpers.callMethod(observedTask,"getBounds")
-                                    +" translucent="+XposedHelpers.callMethod(observedTask,"isForceTranslucent")
+                                    +" side="+MiStepSideRoleChange.isSide(observedTask)
                                     +" lease="+(lease!=null)+" alive="+(lease!=null && MiStepDesktopLaunchBridge.recentsLeaseAlive(lease)));
                         }
                         if(MiStepImePolicy.isPassiveSideWindow(p.thisObject,sDisplayContent,task->{
@@ -3513,7 +4088,7 @@ public class HostEntry implements IXposedHookLoadPackage {
         String callerPackage = null;
         android.content.Intent launch = null;
         for (Object arg : args) {
-            if (arg instanceof String && "com.miui.home".equals(arg)) {
+            if (arg instanceof String && HomePackages.isHome((String) arg)) {
                 callerPackage = (String) arg;
             } else if (arg instanceof android.content.Intent) {
                 launch = (android.content.Intent) arg;
@@ -3685,45 +4260,45 @@ public class HostEntry implements IXposedHookLoadPackage {
         // Publish the incoming workspace state before it runs, so entering from a
         // fullscreen landscape app cannot request native-fullscreen suspension.
         sZoomed = scale != 1f;
-        if(sZoomed && !previous)topWorkspaceGeneration++;
+        if(sZoomed && !previous) {
+            topWorkspaceGeneration++;
+            // 模块进程可能被系统杀过重建：进入工作区时幂等补注一次端点。
+            retryBridgeRegistrations(sWmsContext);
+        }
         try {
             if (sZoomed) beginFixedMainRotationLocked(dc);
             else endFixedMainRotationLocked(dc);
             if (commit != null) {
                 Object pending = XposedHelpers.callMethod(dc, "getPendingTransaction");
-                commit.transactionId = ((Number) XposedHelpers.callMethod(pending, "getId")).longValue();
+                commit.transactionId = MiStepTransactionCommit.transactionId(pending);
                 if (commit.transactionId == 0L) throw new IllegalStateException("missing WMS transaction id");
-                Class<?> callbackType = XposedHelpers.findClass(
-                        "android.view.SurfaceControl$TransactionCommittedListener", dc.getClass().getClassLoader());
-                Object callback = java.lang.reflect.Proxy.newProxyInstance(callbackType.getClassLoader(),
-                        new Class<?>[]{callbackType}, (proxy, method, args) -> {
-                            if ("hashCode".equals(method.getName())) return System.identityHashCode(proxy);
-                            if ("equals".equals(method.getName())) return args != null && proxy == args[0];
-                            if ("toString".equals(method.getName())) return "MiStepZoomCommit";
-                            if ("onTransactionCommitted".equals(method.getName())) {
-                                boolean exact;
-                                try {
-                                    synchronized (target.globalLock) {
-                                        Object actual = XposedHelpers.getObjectField(dc, "mMagnificationSpec");
-                                        commit.actualScale = actual == null ? 1f : XposedHelpers.getFloatField(actual, "scale");
-                                        commit.actualX = actual == null ? 0f : XposedHelpers.getFloatField(actual, "offsetX");
-                                        commit.actualY = actual == null ? 0f : XposedHelpers.getFloatField(actual, "offsetY");
-                                        exact = commit.applied && target == sZoomTarget
-                                                && sLiveZoomCommit == commit
-                                                && commit.zoom.sameTuple(commit.actualScale, commit.actualX, commit.actualY)
-                                                && commit.zoom.sameTuple(sZoomScale, sZoomOffsetX, sZoomOffset);
-                                    }
-                                    commit.finish(exact, exact ? null : "zoom changed before commit acknowledgement");
-                                } catch (Throwable failure) {
-                                    commit.finish(false, "WMS applied-spec read failed");
-                                }
-                            }
-                            return null;
-                        });
+                Runnable callback = () -> {
+                    boolean exact;
+                    try {
+                        synchronized (target.globalLock) {
+                            Object actual = XposedHelpers.getObjectField(dc, "mMagnificationSpec");
+                            commit.actualScale = actual == null ? 1f : XposedHelpers.getFloatField(actual, "scale");
+                            commit.actualX = actual == null ? 0f : XposedHelpers.getFloatField(actual, "offsetX");
+                            commit.actualY = actual == null ? 0f : XposedHelpers.getFloatField(actual, "offsetY");
+                            exact = commit.applied && target == sZoomTarget
+                                    && sLiveZoomCommit == commit
+                                    && commit.zoom.sameTuple(commit.actualScale, commit.actualX, commit.actualY)
+                                    && commit.zoom.sameTuple(sZoomScale, sZoomOffsetX, sZoomOffset);
+                        }
+                        commit.finish(exact, exact ? null : "zoom changed before commit acknowledgement");
+                    } catch (Throwable failure) {
+                        commit.finish(false, "WMS applied-spec read failed");
+                    }
+                };
                 java.util.concurrent.Executor executor = runnable -> target.handler.post(runnable);
-                XposedHelpers.callMethod(pending, "addTransactionCommittedListener", executor, callback);
+                MiStepTransactionCommit.add(pending, executor, callback);
             }
-            XposedHelpers.callMethod(dc, "applyMagnificationSpec", spec);
+            sApplyingOwnMagnificationSpec.set(Boolean.TRUE);
+            try {
+                XposedHelpers.callMethod(dc, "applyMagnificationSpec", spec);
+            } finally {
+                sApplyingOwnMagnificationSpec.remove();
+            }
         } catch (Throwable error) {
             sZoomed = previous;
             sNativeLandscapeState = previousLandscapeState;
@@ -4019,7 +4594,7 @@ public class HostEntry implements IXposedHookLoadPackage {
 
     private void hookRecentsWallpaper(ClassLoader cl) {
         try {
-            Class<?> util = XposedHelpers.findClass("com.android.wm.shell.shared.TransitionUtil", cl);
+            Class<?> util = ShellCompat.transitionUtil(cl);
             XposedBridge.hookAllMethods(util, "newTarget", new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam p) {
                     if (p.hasThrowable() || p.getResult() == null) return;
@@ -4040,6 +4615,9 @@ public class HostEntry implements IXposedHookLoadPackage {
     }
 
     private void hookShellProviders(ClassLoader cl) {
+        int sdk = android.os.Build.VERSION.SDK_INT;
+        if (sdk == 33) hookShellConstructors(cl, "com.android.wm.shell.");
+        else if (sdk == 34) hookShellConstructors(cl, "com.android.wm.shell.taskview.");
         Class<?> module;
         try {
             module = XposedHelpers.findClass("com.android.wm.shell.dagger.WMShellBaseModule", cl);
@@ -4089,6 +4667,67 @@ public class HostEntry implements IXposedHookLoadPackage {
         log("provider hooks installed: " + hooked);
     }
 
+    private void hookShellConstructors(ClassLoader cl, String taskViewPackage) {
+        // 旧版 Shell 使用不同包名。构造回调只借用原有 organizer 和工厂。
+        String transitionsClass = taskViewPackage + "TaskViewTransitions";
+        hookShellConstructor(cl, taskViewPackage + "TaskViewFactoryController", param -> {
+            Object organizer = null, queue = null, transitions = null;
+            Executor executor = null;
+            Class<?>[] types = ((java.lang.reflect.Constructor<?>) param.method).getParameterTypes();
+            for (int i = 0; i < types.length; i++) {
+                String name = types[i].getName();
+                if ("com.android.wm.shell.ShellTaskOrganizer".equals(name)) organizer = param.args[i];
+                else if ("com.android.wm.shell.common.SyncTransactionQueue".equals(name)) queue = param.args[i];
+                else if (transitionsClass.equals(name)) transitions = param.args[i];
+                else if (Executor.class.isAssignableFrom(types[i])) executor = (Executor) param.args[i];
+            }
+            if (organizer == null || queue == null || executor == null || transitions == null) return;
+            synchronized (HostEntry.class) {
+                if (sTaskViewFactory != null) return;
+                Object factory = null;
+                try { factory = XposedHelpers.getObjectField(param.thisObject, "mImpl"); }
+                catch (NoSuchFieldError absent) { }
+                if (factory == null && ShellCompat.hasMethod(param.thisObject.getClass(), "asTaskViewFactory", 0))
+                    factory = XposedHelpers.callMethod(param.thisObject, "asTaskViewFactory");
+                if (factory instanceof Optional<?> optional) factory = optional.orElse(null);
+                if (factory == null || !MiStepSyncPreparation.bindProvider(organizer, queue)) return;
+                if (sShellExecutor == null) sShellExecutor = executor;
+                if (sTaskViewTransitions == null) sTaskViewTransitions = transitions;
+                sTaskViewFactory = factory;
+                log("captured native TaskViewFactory from constructor");
+            }
+        });
+        hookShellConstructor(cl, transitionsClass, param -> {
+            synchronized (HostEntry.class) {
+                if (sTaskViewTransitions == null) sTaskViewTransitions = param.thisObject;
+            }
+        });
+        hookShellConstructor(cl, "com.android.wm.shell.RootTaskDisplayAreaOrganizer", param -> {
+            synchronized (HostEntry.class) {
+                if (ShellCompat.rootTaskDisplayArea == null) ShellCompat.rootTaskDisplayArea = param.thisObject;
+            }
+        });
+    }
+
+    private void hookShellConstructor(ClassLoader cl, String name,
+            java.util.function.Consumer<XC_MethodHook.MethodHookParam> capture) {
+        try {
+            Class<?> type = XposedHelpers.findClassIfExists(name, cl);
+            if (type == null) return;
+            XposedBridge.hookAllConstructors(type, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.hasThrowable()) return;
+                    try { capture.accept(param); }
+                    catch (RuntimeException | LinkageError error) {
+                        log("Shell constructor capture failed for " + name + ": " + error);
+                    }
+                }
+            });
+        } catch (RuntimeException | LinkageError error) {
+            log("Shell constructor hook unavailable for " + name + ": " + error);
+        }
+    }
+
     private void scheduleStart() {
         if (sStarted) {
             return;
@@ -4110,6 +4749,11 @@ public class HostEntry implements IXposedHookLoadPackage {
                         + " executor=" + sShellExecutor + " transitions=" + sTaskViewTransitions);
                 if (sTaskViewFactory == null || sShellExecutor == null || sTaskViewTransitions == null) {
                     log("missing capability, abort");
+                    return;
+                }
+                String blocker = ShellCompat.transitionWorkspaceBlocker(sContext.getClassLoader());
+                if (blocker != null) {
+                    log("workspace unavailable: " + blocker);
                     return;
                 }
                 // v1.2.1：不再用一次性自锁挡触发器（重启后"呼不出/退不出"的根源）。
@@ -4196,17 +4840,48 @@ public class HostEntry implements IXposedHookLoadPackage {
             log("broadcast trigger failed: " + t);
         }
         try {
+            // 供桌面图标与状态栏磁贴使用的独立通道，仅放行同签名 MiStep 应用（CONTROL_WORKSPACE）。
+            final Handler mainHandler = new Handler(Looper.getMainLooper());
+            android.content.BroadcastReceiver appToggleReceiver = new android.content.BroadcastReceiver() {
+                @Override
+                public void onReceive(android.content.Context context, android.content.Intent intent) {
+                    setResultCode(android.app.Activity.RESULT_OK);
+                    boolean fromTile = intent != null
+                            && intent.getBooleanExtra(EntryPortalPolicy.EXTRA_FROM_TILE, false);
+                    boolean fromLauncher = intent != null
+                            && intent.getBooleanExtra(EntryPortalPolicy.EXTRA_FROM_LAUNCHER, false);
+                    log("app portal toggle received fromTile=" + fromTile + " fromLauncher=" + fromLauncher);
+                    if (fromTile) {
+                        collapseStatusBarPanelsForPortal(sContext);
+                    }
+                    long delayMs = EntryPortalPolicy.toggleDelayMs(fromTile, fromLauncher);
+                    if (delayMs > 0L) {
+                        mainHandler.postDelayed(toggle, delayMs);
+                    } else {
+                        mainHandler.post(toggle);
+                    }
+                }
+            };
+            android.content.IntentFilter appToggleFilter =
+                    new android.content.IntentFilter(EntryPortalPolicy.ACTION_APP_TOGGLE);
+            sContext.registerReceiver(appToggleReceiver, appToggleFilter,
+                    EntryPortalPolicy.CONTROL_PERMISSION, null, android.content.Context.RECEIVER_EXPORTED);
+            log("app portal toggle trigger armed: " + EntryPortalPolicy.ACTION_APP_TOGGLE);
+        } catch (Throwable t) {
+            log("app portal toggle trigger failed: " + t);
+        }
+        try {
             android.content.BroadcastReceiver screenReceiver = new android.content.BroadcastReceiver() {
                 @Override
                 public void onReceive(android.content.Context context, android.content.Intent intent) {
                     if (android.content.Intent.ACTION_CLOSE_SYSTEM_DIALOGS.equals(intent.getAction())) {
                         String reason = intent.getStringExtra("reason");
                         log("native system dialogs close reason=" + reason);
+                        // HyperOS 2/3/4 导航事件（含 homekey/fs_gesture/gestureNav/recentapps）统一交宿主处理：
+                        // 不再触发工作区自动退出，同时保留横屏挂起后 homekey 恢复与空桌面手势进多任务。
                         if (MiStepNavigationPolicy.shouldSuspend(reason)
-                                || "fs_gesture".equals(reason) || "recentapps".equals(reason))
+                                || MiStepNavigationPolicy.isNavigationEvent(reason))
                             MiStepHost.onSystemNavigation(reason);
-                        else if ("gestureNav".equals(reason) || "recentapps".equals(reason))
-                            log("native gesture navigation leaves Mi Step active");
                         return;
                     }
                     if (android.content.Intent.ACTION_USER_PRESENT.equals(intent.getAction())) {
@@ -4230,6 +4905,19 @@ public class HostEntry implements IXposedHookLoadPackage {
             log("screen trigger armed");
         } catch (Throwable t) {
             log("screen trigger failed: " + t);
+        }
+    }
+
+    /** 状态栏磁贴点击后先收起控制中心/通知栏，再切换工作区。 */
+    private static void collapseStatusBarPanelsForPortal(android.content.Context context) {
+        if (context == null) return;
+        try {
+            Object sbm = context.getSystemService("statusbar");
+            if (sbm == null) return;
+            java.lang.reflect.Method collapse = sbm.getClass().getMethod("collapsePanels");
+            collapse.invoke(sbm);
+        } catch (Throwable error) {
+            log("portal collapse status bar failed: " + error);
         }
     }
 
@@ -4566,6 +5254,12 @@ public class HostEntry implements IXposedHookLoadPackage {
 
     @SuppressWarnings("unused")
     private static final Map<String, String> NOTES = new LinkedHashMap<>();
+
+    /**
+     * beta55 任务1（system_server 侧，最佳努力）：HyperOS 1-4 的 getMiuiTransitionWindowCornerRadius
+     * 与 MIUI14/Android13 的 WindowAnimationSpec/DisplayContent/Transaction 受控直角转场。
+     * 所有挂点独立 try/catch 可选降级；圆角改写仅在 ThreadLocal 深度 > 0 时发生。
+     */
 }
 
 

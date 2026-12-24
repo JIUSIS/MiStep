@@ -28,7 +28,7 @@ import java.util.*;
 public class HomeCompactRegression {
  static int checks;static void check(boolean v,String why){checks++;if(!v)throw new AssertionError(why);}
  static class Bitmap{boolean recycled;void recycle(){recycled=true;}boolean isRecycled(){return recycled;}}
- static class Rect{int left,top,right,bottom;Rect(int a,int b,int c,int d){left=a;top=b;right=c;bottom=d;}}
+ static class Rect{int left,top,right,bottom;Rect(){}Rect(int a,int b,int c,int d){left=a;top=b;right=c;bottom=d;}void set(int a,int b,int c,int d){left=a;top=b;right=c;bottom=d;}boolean isEmpty(){return left>=right||top>=bottom;}static boolean intersects(Rect a,Rect b){return a.left<b.right&&a.top<b.bottom&&b.left<a.right&&b.top<a.bottom;}}
  static class View{int hintUpdates,touchUpdates,rectUpdates,releases;}
  static class Root{int layouts;void requestLayout(){layouts++;}}
  static class SideInputViewport{int removals;void removeView(View v){removals++;}}
@@ -44,11 +44,17 @@ public class HomeCompactRegression {
  static class SystemClock{static long uptimeMillis(){return 10000;}}
  static class MiStepClipboard{static MiStepClipboard get(Object c){return new MiStepClipboard();}void close(){}}
  static class MiStepTopNativeCaption{static void refresh(){}} // Separate production caption/queue suite.
- static class StatusBar{void hideFor(Promotion p,Runnable r){}}
+ static class StatusBar{void hideFor(Promotion p,Runnable r){}void finish(Promotion p){}}
+ static class SwapStatusBarLease{static final long TIMEOUT_MS=5000L;}
  static class Idle{List<Runnable>queue=new ArrayList<>();}
  static class WindowState{final int taskId;int slotIndex;boolean active=true;WindowState(int t,int s){taskId=t;slotIndex=s;}void clear(){active=false;slotIndex=-1;}}
  static class VisibilityRepair{void reset(){}}
- static class Slot implements SlotPositions.Entry {
+  Object getSurfaceField(Object target,String name){return null;}
+ void startSideLaunchPop(Slot slot,int retry){}
+ void cancelAllSideLaunchPops(){}
+ void cancelSideLaunchPop(Slot slot,boolean restoreSurface){}
+ void beginSideLaunchPopBackdrop(Slot slot){}
+static class Slot implements SlotPositions.Entry {boolean launchPopPending;boolean launchPopDeferCompact;long launchPopGeneration;Object launchPopAnimator;float launchPopFactor=1f;float launchPopAlpha=1f;Object launchPopBackdrop;Object launchPopLease;
   int index,sideRow=-1,taskId=-1,removalCheckTask=-1,retiredTaskId=-1,taskUid,windowMode=6,modeRepairAttempts,scaleTaskId,scaleAttempts;
   Object taskToken,scaleSurface,bufferedDown,controller;String pkg;View view=new View(),hint;int[]rect;
   boolean nativeReleasePending,closing,occupied,parked,frozen,promoting,taskVisible,launching,injecting,modeAdmissionPending,scaleOnLeash,reassertPending;
@@ -56,21 +62,27 @@ public class HomeCompactRegression {
   VisibilityRepair visibilityRepair=new VisibilityRepair();PendingSidePromotion pendingSidePromotion;
   Slot(int i){index=i;}public int position(){return index;}public void position(int v){index=v;}
  }
- static class Promotion{Slot slot;boolean cancelled,cancelRequested,externalLaunch,previousMainOnRight,targetMainOnRight;long sceneEpoch,bindingEpoch;int taskId;Object token;Home homeBeforeCover=new Home();Promotion(Slot s,Slot[] slots){this(s);}Promotion(Slot s){slot=s;taskId=s.taskId;token=s.taskToken;}}
+ static class Promotion{Slot slot;boolean cancelled,cancelRequested,externalLaunch,nativeHome,previousMainOnRight,targetMainOnRight;long sceneEpoch,bindingEpoch;int taskId;Object token;Home homeBeforeCover=new Home();Promotion(Slot s,Slot[] slots){this(s);}Promotion(Slot s){slot=s;taskId=s.taskId;token=s.taskToken;}}
  static class Home{int id=1;Object token=new Object();}
+ static class LiveTask{LiveTask(Slot slot){}}
  static class HomeTaskReturn{int app;HomeTaskReturn(int a,Object b,int c,Object d){app=a;}}
- static class Layout{boolean tabletLandscape;int cellCount=3;int[]cellBounds(int i){return new int[]{0,100+i*100,100,200+i*100};}}
+ static class Layout{boolean tabletLandscape;int cellCount=3;int sideViewportLeft=0,sideViewportTop=0,sideViewportRight=1080,sideViewportBottom=2400;int[]cellBounds(int i){return new int[]{0,100+i*100,100,200+i*100};}int[] sideScrollBounds(int row,float offset){return cellBounds(row);}}
  static class CellMovePreview {
   static class Move{Move(Rect a,Rect b,View c){}}
   CellMovePreview(Root r,Bitmap b,Rect x,List<Move>m){}void close(){}void setOnClosed(Runnable r){}
  }
- static class Main{List<Runnable>queue=new ArrayList<>();void postDelayed(Runnable r,long d){queue.add(r);}void post(Runnable r){queue.add(r);}}
+ static class Main{
+  List<Runnable>queue=new ArrayList<>(),expiry=new ArrayList<>();
+  void postDelayed(Runnable r,long d){(d==SwapStatusBarLease.TIMEOUT_MS?expiry:queue).add(r);}
+  void post(Runnable r){queue.add(r);}
+ }
  int SLOT_COUNT=4,CELL_SLOT_COUNT=4,SLOT_TOP=4;final int SLOT_MAIN=0;Slot[]slots=new Slot[4];Root root=new Root();Layout layout=new Layout();
  static class TopState {Object owner(){return null;}void release(Object key,boolean dismissed){}}
  TopState topTaskState=new TopState();Slot topOriginalSlot;
  Promotion promotion;HomeTaskReturn coveredHome;CellMovePreview cellMovePreview;boolean compactPending;Slot launchCurrentSlot;Object cellMotion;
  final List<Slot> sideOrder=new ArrayList<>(),sideAttached=new ArrayList<>();
  final Map<Slot,Float> sideCompactionShift=new IdentityHashMap<>();
+ final List<Rect> sideCompactionHintRects=new ArrayList<>();
  boolean sideArmed,sideCaptured,sideCompacting,sideScrolling,tabletDevice;Object sideScrollAnimator,pendingSideView;
  float sideOffset,savedSideOffset;
  int animatedSideRows,appendedSideRows;
@@ -89,6 +101,8 @@ public class HomeCompactRegression {
  boolean isSideMotionRunning(){return sideScrollAnimator!=null;}
  boolean ensureSideViewport(){return true;}
  boolean canMoveSideRows(){return true;}
+ boolean clipToSideViewport(Rect r){return r.left<1080&&r.top<2400&&r.right>0&&r.bottom>0;}
+ Rect sideViewportBounds(){return new Rect(0,0,1080,2400);}
  void layoutSideViewport(boolean all){lastFullSideLayout=all;}
  void syncSideViewportFocus(){}
  void recycleSideVelocity(){}
@@ -103,6 +117,7 @@ public class HomeCompactRegression {
  Main main=new Main();Map<Integer,WindowState> taskWindowStates=new HashMap<>();final Object taskWindowStatesLock=new Object();
  int focusDone,previewFinished,registrations;boolean mainOnRight=true;
  void resumeNotificationLaunch(Promotion p){}void traceSwapEvent(String s){}void releaseCompactSnapshot(Promotion p){}void finishSwapPreview(Promotion p,long d){previewFinished++;}
+ void restoreLiveSwapVisual(Promotion p){}
  void releaseRetainedTopSnapshot(){}
  void finishPendingSuspend(){focusDone++;}void log(String s){}void closeSwapPreview(){}
  void recycleBuffered(Slot s){s.bufferedDown=null;}
@@ -112,6 +127,11 @@ public class HomeCompactRegression {
  void animateCellMoves(List<CellMovePlan> moves,int emptySlots){for(Slot s:slots){applyRect(s);updateHint(s);updateTouchRegion(s);}}
  void requestCompaction(){compactPending=true;}
  void publishDesktopSideTasks(){registrations++;}
+ void confirmContentDragPromotion(Promotion ticket){check(promotion==null,"Home promotion must settle before updating drag destination");}
+ boolean legacyTaskView(Slot slot){return false;}
+ void startLegacyPromotion(Promotion ticket,LiveTask outgoing,LiveTask incoming,boolean collect){}
+ void returnToSystem(Slot slot,boolean background,boolean retain,boolean nativeAlreadyFullscreen,
+        Runnable success,java.util.function.Consumer<String> failure){success.run();}
  boolean isActive(Slot s){return s.index>0&&s.index<SLOT_COUNT&&slots[s.index]==s;}
  boolean executeOnShell(Runnable r){r.run();return true;}
  Home existingHomeTask(){return new Home();}
@@ -314,6 +334,11 @@ public class HomeCompactRegression {
   check(h.promotionChecks==0&&h.main.queue.isEmpty(),"no ownership handoff before original transition completion");
   h.observed.run();check(h.promotionChecks==0&&h.transitions.queue.size()==1,"finish signal waits for native tracks idle");
   h.transitions.queue.remove(0).run();h.main.queue.remove(0).run();check(h.promotionChecks==1,"handoff observation follows original transition idle");
+  check(h.main.expiry.size()==1,"external promotion keeps an independent watchdog");
+  Runnable expiry=h.main.expiry.remove(0);h.promotion.cancelled=true;expiry.run();
+  check(h.failures==0,"watchdog does not affect a completed promotion");
+  h=new HomeCompactRegression();moving=h.slots[1];moving.windowMode=1;h.queueSidePromotion(moving,false);
+  h.main.expiry.remove(0).run();check(h.failures==1,"watchdog resolves external promotion without a visual callback");
   h=new HomeCompactRegression();moving=h.slots[1];moving.windowMode=6;h.queueSidePromotion(moving,true);
   check(h.promotion==null&&moving.pendingSidePromotion!=null&&!h.main.queue.isEmpty(),"early Launcher notice waits for actual native mode1");
   moving.windowMode=1;h.main.queue.remove(0).run();check(h.promotion!=null&&h.promotion.externalLaunch,"same binding mode1 consumes early notice");

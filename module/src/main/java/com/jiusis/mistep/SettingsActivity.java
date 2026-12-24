@@ -69,9 +69,7 @@ public final class SettingsActivity extends Activity {
         runtimeLogs.changed = () -> settings.updateLogs();
         page.addView(settings, new LinearLayout.LayoutParams(-1, 0, 1f));
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
-                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, () -> {
-                    if (!settings.goBack()) finish();
-                });
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::navigateBack);
 
         page.setOnApplyWindowInsetsListener((view, insets) -> {
             android.graphics.Insets bars = insets.getInsets(
@@ -151,6 +149,18 @@ public final class SettingsActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        runtimeLogs.resume();
+    }
+
+    @Override
+    protected void onPause() {
+        runtimeLogs.pause();
+        super.onPause();
+    }
+
+    @Override
     protected void onStop() {
         settings.setStarted(false);
         super.onStop();
@@ -166,9 +176,19 @@ public final class SettingsActivity extends Activity {
     @Override
     public boolean onOptionsItemSelected(MenuItem item) {
         if (item.getItemId() == android.R.id.home) {
-            if (!settings.goBack()) finish();
+            navigateBack();
             return true;
         }
         return super.onOptionsItemSelected(item);
+    }
+
+    @SuppressWarnings("deprecation")
+    @Override
+    public void onBackPressed() {
+        navigateBack();
+    }
+
+    private void navigateBack() {
+        if (settings == null || !settings.goBack()) finish();
     }
 }

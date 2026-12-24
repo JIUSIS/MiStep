@@ -39,13 +39,17 @@ public class LiveLayoutRegression {
   void requestLayout(){layouts++;}void invalidate(){invalidates++;}
  }
  static class FrameLayout extends View {
-  static class LayoutParams {int leftMargin,topMargin,width,height;}
+  static class LayoutParams {
+   int leftMargin,topMargin,width,height;
+   LayoutParams(){this(0,0);}
+   LayoutParams(int w,int h){width=w;height=h;}
+  }
  }
  static class Bar {boolean right;int changes;void setMainOnRight(boolean value){right=value;changes++;}}
  static class Slot {int index;int[] rect;Object token=new Object(),controller=new Object();int applied,touch;}
  final Slot[] slots=new Slot[SLOT_COUNT];final View[] sideBackingViews=new View[SLOT_COUNT];
  int screenW=1200,screenH=2608,wallpapers,zoomWrites,topGeometryChanges,scene=ACTIVE;boolean mainOnRight,workspaceEntering;
- MiStepLayout layout=MiStepLayout.of(screenW,screenH,false,2.75f);FrameLayout root=new FrameLayout();Bar topBar=new Bar();
+ MiStepLayout layout=MiStepLayout.of(screenW,screenH,false,2.75f);FrameLayout root=new FrameLayout();Bar topBar=new Bar();boolean topFace,mainSideAnimating,transferBusy,sideCompacting,topSelectionPending;Object promotion,cellMotion,sideDismiss,topTransition;int carrierSlotIndex=-1;void animateMainSide(boolean right){}static class android{static class animation{static class ValueAnimator{static boolean areAnimatorsEnabled(){return false;}}}}
  LiveLayoutRegression(){for(int i=1;i<SLOT_COUNT;i++){slots[i]=new Slot();slots[i].index=i;sideBackingViews[i]=new View();slots[i].rect=layout.cellBounds(i-1);}}
  void log(String value){}void applyWallpaperBackdrops(){wallpapers++;}
  void writeZoom(boolean on){check(on,"side change requests workspace zoom only");zoomWrites++;}
@@ -57,8 +61,6 @@ public class LiveLayoutRegression {
   __SWAP_TARGET__
   return target;
  }
- int sideSegmentTop(int index){return layout.cellY[index-1];}
- int sideSegmentHeight(int index){return layout.cellHeight[index-1];}
  void applyRect(Slot slot){slot.applied++;}void updateTouchRegion(Slot slot){slot.touch++;}
  void layoutSideViewport(boolean all){}
  int[] slotBounds(Slot slot){return layout.cellBounds(slot.index-1);}
@@ -94,8 +96,10 @@ public class LiveLayoutRegression {
    check(slots[i].token==tokens[i]&&slots[i].controller==controllers[i],"task token/controller identities retained");
    check(slots[i].applied==1&&slots[i].touch==1,"each side owner moves/input refreshes once");
    FrameLayout.LayoutParams p=(FrameLayout.LayoutParams)sideBackingViews[i].getLayoutParams();
-   check(p.leftMargin==(right?0:target.mainWidth)&&p.topMargin==target.cellY[i-1]
-    &&p.width==target.sideWidth&&p.height==target.cellHeight[i-1],"matching background follows target column");
+   int expectedTop=i==1?target.topStrip:target.cellBounds(i-2)[3];
+   check(p.leftMargin==(right?0:target.mainWidth)&&p.topMargin==expectedTop
+    &&p.width==target.sideWidth&&p.topMargin+p.height==target.cellBounds(i-1)[3],
+    "continuous background follows target column");
   }
  }
  void tabletDirection(boolean right){
@@ -142,7 +146,9 @@ public class LiveLayoutRegression {
 }
 '''.replace('__SWAP_TARGET__', target_declaration).replace('__METHOD__', member('    private void applyMainLayout(')).replace('__SET_MAIN_SIDE__', member('    private void setMainSide(')).replace(
     '__LIVE_RECTS__', member('    private static LiveSwapGeometry.Rect liveMainRect(')
-    + '\n' + member('    private static LiveSwapGeometry.Rect liveCellRect('))
+    + '\n' + member('    private static LiveSwapGeometry.Rect liveCellRect(')
+    + '\n' + member('    private int[] sideBackingBounds(')
+    + '\n' + member('    private FrameLayout.LayoutParams sideBackingParams('))
 
 java = out / 'LiveLayoutRegression.java'
 java.write_text(body, encoding='utf8')
@@ -152,3 +158,4 @@ subprocess.run([str(jdk/'javac.exe'), '-encoding', 'UTF-8', '--release', '17', '
                str(root/'module/src/main/java/com/jiusis/mistep/WorkspaceOptions.java'),
                str(root/'module/src/main/java/com/jiusis/mistep/LiveSwapGeometry.java'), str(java)], check=True)
 subprocess.run([str(jdk/'java.exe'), '-cp', str(out), 'com.jiusis.mistep.LiveLayoutRegression'], check=True)
+

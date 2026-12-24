@@ -37,7 +37,25 @@ public class Configuration {
  'android/view/RoundedCorners.java': 'package android.view;public class RoundedCorners{public static final Object NO_ROUNDED_CORNERS=new Object();}',
  'android/view/DisplayShape.java': 'package android.view;public class DisplayShape{public static final Object NONE=new Object();}',
  'android/view/PrivacyIndicatorBounds.java': 'package android.view;public class PrivacyIndicatorBounds{public PrivacyIndicatorBounds(android.graphics.Rect[] r,int rotation){}}',
- 'com/android/server/wm/DisplayFrames.java': 'package com.android.server.wm;public class DisplayFrames{public Object info;public DisplayFrames(Object s,Object i,Object c,Object r,Object p,Object d){info=i;}}',
+ 'com/android/server/wm/DisplayFrames.java': r'''package com.android.server.wm;
+import android.view.InsetsState;
+import com.android.server.wm.utils.WmDisplayCutout;
+public class DisplayFrames{
+ public static class LegacyInfo{public int displayId=3,logicalWidth=400,logicalHeight=554;}
+ public Object info;public int displayId=-1;public WmDisplayCutout cutout;
+ public DisplayFrames(Object s,Object i,Object c,Object r,Object p,Object d){info=i;}
+ public DisplayFrames(int id,InsetsState s,LegacyInfo i,WmDisplayCutout c,Object r,Object p){
+  displayId=id;info=i;cutout=c;
+ }
+}''',
+ 'com/android/server/wm/utils/WmDisplayCutout.java': r'''package com.android.server.wm.utils;
+public class WmDisplayCutout{
+ public Object cutout;public int width,height;
+ public static WmDisplayCutout computeSafeInsets(Object cutout,int width,int height){
+  WmDisplayCutout result=new WmDisplayCutout();result.cutout=cutout;result.width=width;result.height=height;
+  return result;
+ }
+}''',
  'com/jiusis/mistep/PhoneRotationTest.java': r'''package com.jiusis.mistep;
 import android.content.res.Configuration;import android.graphics.Rect;
 public class PhoneRotationTest {
@@ -114,6 +132,12 @@ public class PhoneRotationTest {
   Display d=new Display();d.info.logicalWidth=2880;d.info.logicalHeight=1800;d.info.logicalDensityDpi=320;check(!MiStepTopRotation.phone(d),"tablet path preserved");
   for(int r:new int[]{-1,0,1,2,3,4})check(MiStepTopRotation.rotation(r)==(r==1||r==3?r:0),"system direction mapping");
   Activity detached=new Activity();detached.attached=false;boolean refused=false;try{MiStepTopRotation.apply(new Display(),detached,detached.task,1);}catch(IllegalStateException e){refused=true;}check(refused&&detached.starts==0,"detached task rejected");
+  var legacy=new com.android.server.wm.DisplayFrames.LegacyInfo();Object cutout=new Object();
+  var frames=(com.android.server.wm.DisplayFrames)MiStepDisplayFrames.create(
+   legacy.getClass().getClassLoader(),legacy,cutout,new Object(),new Object(),()->{throw new AssertionError("Android 13 requested a shape");});
+  check(frames.info==legacy&&frames.displayId==3,"Android 13 passes the local viewport and display ID");
+  check(frames.cutout.cutout==cutout&&frames.cutout.width==400&&frames.cutout.height==554,
+   "Android 13 computes safe cutout insets in the new viewport dimensions");
   System.out.println("PhoneRotation checks="+checks+" passed (production methods; native fakes, no visual acceptance)");
  }
 }''',
@@ -121,7 +145,7 @@ public class PhoneRotationTest {
 sources=[]
 for name,content in FILES.items():
  p=OUT/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(content,encoding='utf-8');sources.append(str(p))
-for name in ['MiStepTopRotation','MiStepTopConfiguration','MiStepSideRoleChange','ZoomChannelState','ZoomCommand','ZoomAnimCommand']:
+for name in ['MiStepTopRotation','MiStepDisplayFrames','MiStepTopConfiguration','MiStepSideRoleChange','ZoomChannelState','ZoomCommand','ZoomAnimCommand']:
  sources.append(str(ROOT/f'module/src/main/java/com/jiusis/mistep/{name}.java'))
 subprocess.run([str(JDK/'javac.exe'),'-encoding','UTF-8','--release','17','-d',str(OUT),*sources],check=True)
 subprocess.run([str(JDK/'java.exe'),'-cp',str(OUT),'com.jiusis.mistep.PhoneRotationTest'],check=True)

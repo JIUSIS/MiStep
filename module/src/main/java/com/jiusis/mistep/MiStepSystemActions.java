@@ -4,19 +4,33 @@ import android.view.View;
 
 import android.app.KeyguardManager;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.content.pm.ServiceInfo;
+import android.content.res.Resources;
+import android.graphics.drawable.Drawable;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.os.UserHandle;
 import android.widget.Toast;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Proxy;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
@@ -25,10 +39,16 @@ import de.robv.android.xposed.XposedHelpers;
 final class MiStepSystemActions {
     private static final String HOST =
             "com.android.systemui.qs.pipeline.domain.adapter.MiuiQSHostAdapter";
+    /** OS2/3 没有 `dnd` 快捷开关，勿扰改由 system_server 侧的 NotificationManager 执行。 */
+    static final String DND_ACTION = "com.jiusis.mistep.SET_DND";
     private static final String FLASHLIGHT =
             "com.android.systemui.controlcenter.policy.MiuiFlashlightControllerImpl";
+    private static final String FLASHLIGHT_MIUI14 =
+            "com.android.systemui.statusbar.policy.MiuiFlashlightControllerImpl";
     private static final String OEM_RECORD_SPEC =
             "custom(com.miui.screenrecorder/.service.QuickService)";
+    private static final String QS_PLUGIN = "miui.systemui.plugin";
+    private static final String TILE_SERVICE_PERMISSION = "android.permission.BIND_QUICK_SETTINGS_TILE";
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final Map<String, Object> ownedTiles = new HashMap<>();
     private static final Map<String, Long> lastRequests = new HashMap<>();
@@ -43,7 +63,6 @@ final class MiStepSystemActions {
     static synchronized void install(ClassLoader loader) {
         if (installed) return;
         installed = true;
-        MiStepOs4Controls.install(loader);
         try {
             Class<?> type = hostType(loader);
             XposedBridge.hookAllConstructors(type, new XC_MethodHook() {
@@ -55,7 +74,10 @@ final class MiStepSystemActions {
             logFailure("install", error);
         }
         try {
-            Class<?> type = XposedHelpers.findClass(FLASHLIGHT, loader);
+            // MIUI 14 的控制器仍在状态栏策略包，两代接口均由原生控制器执行。
+            Class<?> type = XposedHelpers.findClassIfExists(FLASHLIGHT, loader);
+            if (type == null) type = XposedHelpers.findClassIfExists(FLASHLIGHT_MIUI14, loader);
+            if (type == null) return;
             XposedBridge.hookAllConstructors(type, new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam param) {
                     if (!param.hasThrowable()) flashlight = new WeakReference<>(param.thisObject);
@@ -133,19 +155,338 @@ final class MiStepSystemActions {
         request(context, spec, label, () -> clickTile(spec));
     }
 
-    static final class QuickSettingState {
-        final int state;
-        final String label;
-        final Object nativeState;
-        QuickSettingState(int state, String label) { this(state, label, null); }
-        QuickSettingState(int state, String label, Object nativeState) {
-            this.state = state; this.label = label; this.nativeState = nativeState;
+    record NativeChoice(String spec, String label, boolean needsSystemAdd) {}
+
+    record NativeState(String label, int state, Drawable icon, boolean toggle) {}
+
+    /** The ROM supplies its own list of stock shortcuts, including unpinned ones. */
+    private static Set<String> stockSpecs(Context context, Object currentHost) {
+        Set<String> specs = new LinkedHashSet<>();
+        try {
+            Object configured = XposedHelpers.callMethod(currentHost, "getStockTiles");
+            if (configured instanceof String list) addStockSpecs(specs, list);
+            if (!specs.isEmpty()) return specs;
+        } catch (RuntimeException | LinkageError unavailable) {}
+        Resources resources = context.getResources();
+        String[] names = DeviceProfile.isTablet(context)
+                ? new String[]{"miui_quick_settings_tiles_stock_pad",
+                        "miui_quick_settings_tiles_stock", "quick_settings_tiles_stock"}
+                : new String[]{"miui_quick_settings_tiles_stock", "quick_settings_tiles_stock"};
+        for (String name : names) {
+            int id = resources.getIdentifier(name, "string", "com.android.systemui");
+            if (id == 0) continue;
+            addStockSpecs(specs, resources.getString(id));
+            if (!specs.isEmpty()) break;
+        }
+        return specs;
+    }
+
+    private static void addStockSpecs(Set<String> specs, String list) {
+        for (String part : list.split(",")) {
+            String spec = part.trim();
+            if (ControlCenterTiles.validNativeSpec(spec) && !spec.startsWith("custom("))
+                specs.add(spec);
+        }
+    }
+
+    private static final class NativeLease {
+        final Object tile;
+        final boolean owned;
+
+        NativeLease(Object tile, boolean owned) {
+            this.tile = tile;
+            this.owned = owned;
+        }
+
+        void close() {
+            if (owned) try {
+                XposedHelpers.callMethod(tile, "destroy");
+            } catch (Throwable error) {
+                logFailure("native tile release", error);
+            }
+        }
+    }
+
+    private static NativeLease openNativeTile(Context context, String spec) {
+        if (!ControlCenterTiles.validNativeSpec(spec)) return null;
+        Object currentHost = requireHost();
+        Object tile = findTile(currentHost, spec);
+        if (tile != null) return new NativeLease(tile, false);
+        // Unpinned stock tiles come from the ROM's own catalogue. Custom services must
+        // already have been added to the native control center by the current user.
+        if (spec.startsWith("custom(") || !stockSpecs(context, currentHost).contains(spec)) return null;
+        tile = XposedHelpers.callMethod(currentHost, "createTile", spec);
+        return tile == null ? null : new NativeLease(tile, true);
+    }
+
+    private static String nativeLabel(Context context, Object tile, String spec) {
+        Object label = XposedHelpers.callMethod(tile, "getTileLabel");
+        if (label instanceof CharSequence text && !text.toString().isBlank()
+                && !spec.contentEquals(text)) return text.toString();
+        String resource = switch (spec) {
+            case "scanner" -> "quick_settings_scanner_label";
+            case "aitranslate" -> "quick_settings_aitranslate_label_new";
+            case "freeformhang" -> "quick_settings_hang_label";
+            case "aisubtitles" -> "quick_settings_aisubtitles_label";
+            case "voicetrans" -> "quick_settings_voice_trans_label_new";
+            case "dolbyatomssound" -> "dolby_atoms_sound_effect_label";
+            case "gps" -> "quick_settings_location_label";
+            case "taskmanager" -> "quick_settings_task_manager_lable";
+            default -> null;
+        };
+        if (resource != null) {
+            try {
+                Resources plugin = context.getPackageManager().getResourcesForApplication(QS_PLUGIN);
+                int id = plugin.getIdentifier(resource, "string", QS_PLUGIN);
+                if (id != 0) return plugin.getString(id);
+            } catch (PackageManager.NameNotFoundException | Resources.NotFoundException ignored) {}
+            int id = context.getResources().getIdentifier(resource, "string", "com.android.systemui");
+            if (id != 0) return context.getString(id);
+        }
+        Object state = XposedHelpers.callMethod(tile, "getState");
+        if (state != null) {
+            Object stateLabel = XposedHelpers.getObjectField(state, "label");
+            if (stateLabel instanceof CharSequence text && !text.toString().isBlank())
+                return text.toString();
+        }
+        return spec;
+    }
+
+    private static ComponentName tileComponent(String spec) {
+        return spec.startsWith("custom(")
+                ? ComponentName.unflattenFromString(spec.substring(7, spec.length() - 1)) : null;
+    }
+
+    /** Discover service labels without starting unadded tiles. */
+    private static void addUnaddedChoices(Context context, int user, List<String> liveSpecs,
+            List<NativeChoice> choices) {
+        try {
+            Context current = (Context) XposedHelpers.callMethod(context, "createContextAsUser",
+                    XposedHelpers.callStaticMethod(UserHandle.class, "of", user), 0);
+            PackageManager packages = current.getPackageManager();
+            Set<ComponentName> live = new HashSet<>();
+            for (String spec : liveSpecs) {
+                ComponentName component = tileComponent(spec);
+                if (component != null) live.add(component);
+            }
+            Intent intent = new Intent("android.service.quicksettings.action.QS_TILE");
+            for (ResolveInfo match : packages.queryIntentServices(intent, PackageManager.GET_META_DATA)) {
+                ServiceInfo service = match.serviceInfo;
+                if (!canOfferService(context, service)) continue;
+                ComponentName component = new ComponentName(service.packageName, service.name);
+                if (!live.add(component)) continue;
+                String spec = "custom(" + component.flattenToShortString() + ")";
+                CharSequence label = service.loadLabel(packages);
+                if (ControlCenterTiles.validNativeSpec(spec) && label != null
+                        && !label.toString().isBlank())
+                    choices.add(new NativeChoice(spec, label.toString(), true));
+            }
+        } catch (RuntimeException | LinkageError unavailable) {
+            logFailure("native app shortcuts", unavailable);
+        }
+    }
+
+    private static boolean canOfferService(Context context, ServiceInfo service) {
+        if (service == null || !service.exported
+                || !TILE_SERVICE_PERMISSION.equals(service.permission)
+                || service.getIconResource() == 0) return false;
+        String devices = service.metaData == null ? null
+                : service.metaData.getString("com.android.device.restriction");
+        if (devices != null && !devices.isBlank()) {
+            boolean allowed = false;
+            for (String device : devices.split(";")) {
+                if (Build.DEVICE.equals(device.trim())) {
+                    allowed = true;
+                    break;
+                }
+            }
+            if (!allowed) return false;
+        }
+        if ("com.google.android.gms.nearby.sharing.SharingTileService".equals(service.name)) {
+            Class<?> rom = XposedHelpers.findClassIfExists("miui.os.Build", context.getClassLoader());
+            if (rom != null) return XposedHelpers.getStaticBooleanField(rom, "IS_INTERNATIONAL_BUILD");
+        }
+        return true;
+    }
+
+    static void showNativeControlCenter(Context context) {
+        request(context, "native-control-center", "系统控制中心", () -> {
+            XposedHelpers.callMethod(context.getSystemService("statusbar"), "expandSettingsPanel",
+                    new Object[] { null });
+            Toast.makeText(context, "在「编辑与排序」中添加此功能", Toast.LENGTH_SHORT).show();
+        });
+    }
+
+    /** Query at most a small batch per main-loop turn, releasing temporary stock tiles. */
+    static Runnable queryNativeChoices(Context context, Consumer<List<NativeChoice>> complete) {
+        int user = QuickAppPins.user();
+        Set<String> specs = new LinkedHashSet<>();
+        if (user < 0) {
+            complete.accept(List.of());
+            return () -> {};
+        }
+        try {
+            Object currentHost = requireHost();
+            Object result = XposedHelpers.callMethod(currentHost, "getTiles");
+            if (result instanceof Collection<?> tiles) for (Object tile : tiles) {
+                if (tile == null) continue;
+                Object key = XposedHelpers.callMethod(tile, "getTileSpec");
+                if (key instanceof String spec && ControlCenterTiles.validNativeSpec(spec))
+                    specs.add(spec);
+            }
+            specs.addAll(stockSpecs(context, currentHost));
+        } catch (Throwable error) {
+            logFailure("native catalog", error);
+        }
+        List<String> pending = new ArrayList<>(specs);
+        List<NativeChoice> choices = new ArrayList<>();
+        boolean[] cancelled = {false};
+        Runnable query = new Runnable() {
+            private int index;
+
+            @Override public void run() {
+                if (cancelled[0] || QuickAppPins.user() != user) return;
+                for (int end = Math.min(index + 3, pending.size()); index < end; index++) {
+                    String spec = pending.get(index);
+                    NativeLease lease = null;
+                    try {
+                        lease = openNativeTile(context, spec);
+                        if (lease != null && Boolean.TRUE.equals(
+                                XposedHelpers.callMethod(lease.tile, "isAvailable")))
+                            choices.add(new NativeChoice(spec, nativeLabel(context, lease.tile, spec), false));
+                    } catch (Throwable unavailable) {
+                        logFailure("native catalog " + spec, unavailable);
+                    } finally {
+                        if (lease != null) lease.close();
+                    }
+                }
+                if (index < pending.size()) {
+                    MAIN.post(this);
+                } else {
+                    addUnaddedChoices(context, user, pending, choices);
+                    complete.accept(List.copyOf(choices));
+                }
+            }
+        };
+        MAIN.post(query);
+        return () -> {
+            cancelled[0] = true;
+            MAIN.removeCallbacks(query);
+        };
+    }
+
+    /** Owns a stock tile only for the lifetime of a configured workspace button. */
+    static final class NativeBinding {
+        private final Context context;
+        private final String spec;
+        private final int user;
+        private final Consumer<NativeState> changed;
+        private final Object token = new Object();
+        private NativeLease lease;
+        private Object callback;
+        private String label;
+        private int state;
+        private boolean released;
+
+        NativeBinding(Context context, String spec, Consumer<NativeState> changed) {
+            this.context = context;
+            this.spec = spec;
+            this.changed = changed;
+            user = QuickAppPins.user();
+            label = spec;
+            MAIN.post(this::bind);
+        }
+
+        private void bind() {
+            if (released || user < 0 || user != QuickAppPins.user()) return;
+            try {
+                lease = openNativeTile(context, spec);
+                if (lease == null || !Boolean.TRUE.equals(
+                        XposedHelpers.callMethod(lease.tile, "isAvailable"))) {
+                    close();
+                    changed.accept(new NativeState(label, 0, null, false));
+                    return;
+                }
+                Object tile = lease.tile;
+                label = nativeLabel(context, tile, spec);
+                Class<?> type = XposedHelpers.findClass(
+                        "com.android.systemui.plugins.qs.QSTile$Callback", tile.getClass().getClassLoader());
+                callback = Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type},
+                        (proxy, method, args) -> {
+                            if ("hashCode".equals(method.getName())) return System.identityHashCode(proxy);
+                            if ("equals".equals(method.getName())) return args != null && proxy == args[0];
+                            if ("toString".equals(method.getName())) return "MiStepNativeShortcut";
+                            if ("getCallbackType".equals(method.getName())) return 0;
+                            if ("onStateChanged".equals(method.getName())) MAIN.post(this::update);
+                            return null;
+                        });
+                XposedHelpers.callMethod(tile, "addCallback", callback);
+                XposedHelpers.callMethod(tile, "setListening", token, true);
+                XposedHelpers.callMethod(tile, "refreshState");
+                update();
+            } catch (Throwable error) {
+                logFailure("native observe " + spec, error);
+                close();
+                changed.accept(new NativeState(label, 0, null, false));
+            }
+        }
+
+        private void update() {
+            if (released || lease == null || user != QuickAppPins.user()) return;
+            try {
+                Object value = XposedHelpers.callMethod(lease.tile, "getState");
+                if (value == null) return;
+                state = XposedHelpers.getIntField(value, "state");
+                Object icon = XposedHelpers.getObjectField(value, "icon");
+                if (icon == null) {
+                    try {
+                        Object supplier = XposedHelpers.getObjectField(value, "iconSupplier");
+                        if (supplier instanceof java.util.function.Supplier<?> source)
+                            icon = source.get();
+                    } catch (Throwable unavailable) {}
+                }
+                Drawable drawable = null;
+                if (icon != null) {
+                    try {
+                        Object result = XposedHelpers.callMethod(icon, "getDrawable", context);
+                        if (result instanceof Drawable nativeIcon) drawable = nativeIcon;
+                    } catch (Throwable unavailable) {}
+                }
+                boolean toggle = value.getClass().getSimpleName().endsWith("BooleanState");
+                changed.accept(new NativeState(label, state, drawable, toggle));
+            } catch (Throwable error) {
+                logFailure("native state " + spec, error);
+            }
+        }
+
+        void click() {
+            request(context, spec, label, () -> {
+                if (released || lease == null || user != QuickAppPins.user() || state == 0)
+                    throw new IllegalStateException("Native shortcut unavailable");
+                if (!lease.owned && findTile(requireHost(), spec) != lease.tile)
+                    throw new IllegalStateException("Native shortcut changed");
+                clickAvailableTile(lease.tile);
+            });
+        }
+
+        void close() {
+            if (released) return;
+            released = true;
+            if (lease == null) return;
+            if (callback != null) {
+                try { XposedHelpers.callMethod(lease.tile, "removeCallback", callback); }
+                catch (Throwable error) { logFailure("native callback release", error); }
+                try { XposedHelpers.callMethod(lease.tile, "setListening", token, false); }
+                catch (Throwable error) { logFailure("native listener release", error); }
+            }
+            lease.close();
+            lease = null;
+            callback = null;
         }
     }
 
     /** Keep one listening token per visible control; the tile supplies actual controller state. */
-    static Runnable observeQuickSetting(String spec, Consumer<QuickSettingState> changed) {
-        String label = quickSettingLabel(spec);
+    static Runnable observeQuickSetting(String spec, IntConsumer changed) {
         Object token = new Object();
         Object[] binding = new Object[2];
         boolean[] released = {false};
@@ -162,9 +503,8 @@ final class MiStepSystemActions {
                             if ("toString".equals(method.getName())) return "MiStepQuickSetting-" + spec;
                             if ("getCallbackType".equals(method.getName())) return 0;
                             if ("onStateChanged".equals(method.getName()) && args != null && args.length > 0) {
-                                Object state = args[0];
-                                int value = XposedHelpers.getIntField(state, "state");
-                                MAIN.post(() -> { if (!released[0]) changed.accept(new QuickSettingState(value, label, state)); });
+                                int value = XposedHelpers.getIntField(args[0], "state");
+                                MAIN.post(() -> { if (!released[0]) changed.accept(value); });
                             }
                             return null;
                         });
@@ -174,7 +514,7 @@ final class MiStepSystemActions {
                 XposedHelpers.callMethod(tile, "refreshState");
             } catch (Throwable error) {
                 logFailure("observe " + spec, error);
-                if (!released[0]) changed.accept(new QuickSettingState(0, label));
+                if (!released[0]) changed.accept(0);
             }
         });
         return () -> {
@@ -190,14 +530,99 @@ final class MiStepSystemActions {
     }
 
     private static String quickSettingLabel(String spec) {
-        if ("wifi".equals(spec)) return "Wi-Fi";
-        if ("bt".equals(spec)) return "蓝牙";
-        if ("cell".equals(spec)) return "数据";
-        throw new IllegalArgumentException("unsupported control tile");
+        return switch (spec) {
+            case "wifi" -> "Wi-Fi";
+            case "bt" -> "蓝牙";
+            case "cell" -> "数据";
+            case "dnd" -> "勿扰模式";
+            case "rotation" -> "方向锁定";
+            default -> "该功能";
+        };
     }
 
-    static void openVpn(Context context) {
-        request(context, "vpn", "VPN", () -> {
+    /** SystemUI 侧：把勿扰点击转给 system_server 执行（OS2/3 没有 `dnd` 快捷开关）。 */
+    static void toggleDnd(Context context) {
+        request(context, "dnd", "勿扰模式", () -> context.sendBroadcast(
+                new Intent(DND_ACTION).setPackage("android"),
+                android.Manifest.permission.WRITE_SECURE_SETTINGS));
+    }
+
+    /**
+     * system_server 侧：读 `Settings.Global.zen_mode`（不是 Secure），
+     * 目标值 0/1 翻转后按实际签名调用 `setZenMode`：Android 15/17 是
+     * `(int, Uri, String, boolean)`，旧版本是 `(int, Uri, String)`。
+     */
+    static void receiveDnd(Context context) {
+        long token = android.os.Binder.clearCallingIdentity();
+        try {
+            int current = zenMode(context);
+            int next = DndPolicy.next(current);
+            Object service = XposedHelpers.callStaticMethod(
+                    Class.forName("android.os.ServiceManager"), "getService", "notification");
+            if (service == null) throw new IllegalStateException("notification service unavailable");
+            if (invokeExact(service, "setZenMode", new Class<?>[]{int.class, android.net.Uri.class,
+                    String.class, boolean.class}, next, null, "mistep", true)) return;
+            if (invokeExact(service, "setZenMode", new Class<?>[]{int.class, android.net.Uri.class,
+                    String.class}, next, null, "mistep")) return;
+            Object manager = context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (invokeExact(manager, "setZenMode", new Class<?>[]{int.class, android.net.Uri.class,
+                    String.class}, next, null, "mistep")) return;
+            throw new IllegalStateException("setZenMode signature unavailable");
+        } catch (Throwable error) {
+            XposedBridge.log("[Mi Step] dnd apply failed: " + error);
+        } finally {
+            android.os.Binder.restoreCallingIdentity(token);
+        }
+    }
+
+    static int zenMode(Context context) {
+        try {
+            return android.provider.Settings.Global.getInt(
+                    context.getContentResolver(), "zen_mode", DndPolicy.OFF);
+        } catch (Throwable unavailable) {
+            return DndPolicy.OFF;
+        }
+    }
+
+    /** 磁贴状态跟随 `Settings.Global.zen_mode`，点按后即时亮灭。 */
+    static Runnable observeDnd(Context context, IntConsumer changed) {
+        android.database.ContentObserver observer =
+                new android.database.ContentObserver(MAIN) {
+                    @Override public void onChange(boolean selfChange) {
+                        changed.accept(DndPolicy.state(zenMode(context)));
+                    }
+                };
+        try {
+            context.getContentResolver().registerContentObserver(
+                    android.provider.Settings.Global.getUriFor("zen_mode"), false, observer);
+            changed.accept(DndPolicy.state(zenMode(context)));
+            return () -> context.getContentResolver().unregisterContentObserver(observer);
+        } catch (Throwable error) {
+            logFailure("dnd observer", error);
+            return () -> {};
+        }
+    }
+
+    /** 按精确签名反射调用；找不到或调用失败都返回 false，由调用方回退到下一组签名。 */
+    private static boolean invokeExact(Object target, String name, Class<?>[] types, Object... args) {
+        if (target == null) return false;
+        for (Class<?> type = target.getClass(); type != null && type != Object.class;
+                type = type.getSuperclass()) {
+            try {
+                java.lang.reflect.Method method = type.getDeclaredMethod(name, types);
+                method.setAccessible(true);
+                method.invoke(target, args);
+                return true;
+            } catch (NoSuchMethodException missing) {
+                // try the parent class or the next signature
+            } catch (Throwable failed) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    static void openVpn(Context context) {        request(context, "vpn", "VPN", () -> {
             Intent intent = new Intent(android.provider.Settings.ACTION_VPN_SETTINGS);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             context.startActivity(intent);
@@ -246,7 +671,8 @@ final class MiStepSystemActions {
         request(context, "screenrecord", "录屏", () -> {
             Object currentHost = requireHost();
             Object oemTile = findTile(currentHost, OEM_RECORD_SPEC);
-            if (oemTile != null) {
+            // 澎湃 OS 1 的系统录屏磁贴有缓存状态，关闭控制中心后仍需先通过监听绑定服务。
+            if (oemTile != null && Build.VERSION.SDK_INT > 34) {
                 Object state = XposedHelpers.callMethod(oemTile, "getState");
                 if (state != null && XposedHelpers.getIntField(state, "state") != 0) {
                     clickAvailableTile(oemTile);

@@ -28,6 +28,8 @@ public class XC_MethodHook {public static class MethodHookParam {
 import java.util.*;public class XposedBridge {
  public static Map<String,XC_MethodHook> hooks=new HashMap<>();public static boolean failRegistration;public static int failures;
  public static void hookAllMethods(Class<?> c,String m,XC_MethodHook h){if(failRegistration){failures++;throw new LinkageError("ROM method unavailable");}hooks.put(m,h);}
+ public static void hookMethod(java.lang.reflect.Member m,XC_MethodHook h){if(failRegistration){failures++;throw new LinkageError("ROM method unavailable");}hooks.put(m.getName(),h);}
+ public static void hookAllConstructors(Class<?> c,XC_MethodHook h){if(failRegistration){failures++;throw new LinkageError("ROM method unavailable");}hooks.put("<init>",h);}
  public static void log(String m){}
 }''',
 "de/robv/android/xposed/XposedHelpers.java":r'''package de.robv.android.xposed;
@@ -49,7 +51,8 @@ public class BiometricWindowRegression {
  public static void main(String[]args)throws Throwable{
   XposedHelpers.target=null;MiStepBiometricWindow.install(null);check(XposedBridge.hooks.isEmpty(),"missing native class changed");
   XposedHelpers.target=NativeContainer.class;MiStepBiometricWindow.install(null);
-  check(XposedBridge.hooks.size()==2,"native factory and OEM first-show hook missing");
+  check(XposedBridge.hooks.size()==3,"native factory, OEM first-show and ctor hooks missing");
+  XposedBridge.hooks.get("<init>").after(new XC_MethodHook.MethodHookParam(){{thisObject=new NativeContainer();}});
   for(String pkg:new String[]{null,"com.android.systemui"}){
    XC_MethodHook.MethodHookParam p=new XC_MethodHook.MethodHookParam();WindowManager.LayoutParams a=attrs(2009,pkg);p.result=a;
    XposedBridge.hooks.get("getLayoutParams").after(p);
@@ -59,6 +62,8 @@ public class BiometricWindowRegression {
    p=new XC_MethodHook.MethodHookParam();p.thisObject=c;
    XposedBridge.hooks.get("show$2").before(p);
    check(d.window.updates==1,"OEM window not identified before first show");
+   XposedBridge.hooks.get("show$2").before(p);
+   check(d.window.updates==1,"already marked OEM window is not rewritten on repeated show");
    check(InputMagnificationPolicy.shouldExcludeFromMagnification(2009,"com.android.systemui",d.window.attrs.getTitle()),"first native dialog frame would scale");
    unchanged(d.window.attrs);
   }

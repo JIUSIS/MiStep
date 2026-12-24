@@ -192,6 +192,8 @@ public class BootWarmupTest {
 guard = (SRC / 'MiStepEntryGuard.java').read_text(encoding='utf-8-sig')
 guard_methods = '\n'.join(body(guard, s) for s in (
     '    static boolean canOpen(Context context) {',
+    '    static boolean admitsDisplay(Context context) {',
+    '    static boolean admitsDisplay(int width, int height, int densityDpi) {',
     '    static boolean allows(boolean interactive, boolean keyguardLocked,'))
 guard_test = r'''
 public class EntryGuardServicesTest {
@@ -200,6 +202,8 @@ public class EntryGuardServicesTest {
     static class Context {
         static final String POWER_SERVICE="power",KEYGUARD_SERVICE="lock",USER_SERVICE="user";
         PowerManager power=new PowerManager();KeyguardManager keyguard=new KeyguardManager();UserManager user=new UserManager();
+        android.content.res.Resources resources=new android.content.res.Resources();
+        android.content.res.Resources getResources(){return resources;}
         boolean fail;Object getSystemService(String name){if(fail)throw new IllegalStateException();
             return name.equals(POWER_SERVICE)?power:name.equals(KEYGUARD_SERVICE)?keyguard:user;}
     }
@@ -225,6 +229,8 @@ sources = {
     'TorchControllerTest.java': torch_test,
     'BootWarmupTest.java': warm_test,
     'EntryGuardServicesTest.java': guard_test,
+    'android/util/DisplayMetrics.java': 'package android.util;public class DisplayMetrics {public int widthPixels=1080,heightPixels=2460,densityDpi=440;}',
+    'android/content/res/Resources.java': 'package android.content.res;public class Resources {public android.util.DisplayMetrics getDisplayMetrics(){return new android.util.DisplayMetrics();}}',
     'android/app/ActivityManager.java': 'package android.app;public class ActivityManager{public static boolean monkey;public static boolean isUserAMonkey(){return monkey;}}',
 }
 paths = []

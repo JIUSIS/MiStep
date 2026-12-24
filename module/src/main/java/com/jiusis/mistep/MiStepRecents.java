@@ -1,5 +1,10 @@
 package com.jiusis.mistep;
 
+import android.content.ComponentName;
+import android.content.Intent;
+import android.os.Build;
+import java.lang.reflect.Method;
+import java.util.function.BooleanSupplier;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
@@ -13,6 +18,9 @@ final class MiStepRecents {
     }
     private static final String SAVED = "mistep.recents.previous";
     private static final String ENTERED = "mistep.recents.entered";
+    private static final ComponentName SHELL_MANAGER_HOST =
+            new ComponentName("com.android.shell", "com.android.shell.BugreportWarningActivity");
+    private static final String MANAGER_CATEGORY = "org.lsposed.manager.LAUNCH_MANAGER";
 
     static void install(ClassLoader loader) {
         XC_MethodHook.Unhook visibility = null;
@@ -48,6 +56,48 @@ final class MiStepRecents {
         } catch (Throwable error) {
             if (visibility != null) visibility.unhook();
             XposedBridge.log("MiStepProbe: recents hook unavailable: " + error);
+        }
+    }
+
+    static void keepManagerDuringNavigation(ClassLoader loader, BooleanSupplier workspaceActive) {
+        if (Build.VERSION.SDK_INT > 34) return;
+        try {
+            Class<?> root = XposedHelpers.findClass("com.android.server.wm.RootWindowContainer", loader);
+            Class<?> record = XposedHelpers.findClass("com.android.server.wm.ActivityRecord", loader);
+            for (Method method : root.getDeclaredMethods()) {
+                if (!method.getName().startsWith("lambda$closeSystemDialogActivities$")
+                        || method.getReturnType() != void.class || method.getParameterCount() != 2)
+                    continue;
+                Class<?>[] params = method.getParameterTypes();
+                if (params[0] != String.class || params[1] != record) continue;
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        Object reason = p.args[0];
+                        if (!("fs_gesture".equals(reason) || "homekey".equals(reason))
+                                || !workspaceActive.getAsBoolean()) return;
+                        try {
+                            Object activity = p.args[1];
+                            if (!(XposedHelpers.getObjectField(activity, "intent") instanceof Intent intent)
+                                    || !SHELL_MANAGER_HOST.equals(intent.getComponent())
+                                    || !Intent.ACTION_MAIN.equals(intent.getAction())
+                                    || !intent.hasCategory(MANAGER_CATEGORY)) return;
+                            // Home 键也会结束寄生宿主，副格仍归工作区时按原任务租约保留。
+                            Object lease = MiStepDesktopLaunchBridge.recentsLease(
+                                    XposedHelpers.callMethod(activity, "getTask"));
+                            if (lease != null && MiStepDesktopLaunchBridge.recentsLeaseAlive(lease)) {
+                                p.setResult(null);
+                                XposedBridge.log("MiStepProbe: retained LSPosed side task reason=" + reason);
+                            }
+                        } catch (Throwable unavailable) {
+                            XposedBridge.log("MiStepProbe: manager gesture retention skipped: " + unavailable);
+                        }
+                    }
+                });
+                XposedBridge.log("MiStepProbe: SDK 34 manager gesture retention installed");
+                return;
+            }
+        } catch (Throwable unavailable) {
+            XposedBridge.log("MiStepProbe: manager close callback unavailable: " + unavailable);
         }
     }
 }

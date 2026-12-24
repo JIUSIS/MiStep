@@ -11,9 +11,11 @@ out = Path(sys.argv[1])
 out.mkdir(parents=True, exist_ok=True)
 jdk = Path(os.environ['MISTEP_JAVA_BIN'])
 sources = [root / 'module/src/main/java/com/jiusis/mistep' / name for name in
-           ('RuntimeLogText.java', 'RuntimeDiagnosticBundle.java', 'RuntimeDiagnosticSources.java', 'RuntimeTraceFormat.java')]
+           ('RuntimeLogText.java', 'RuntimeDiagnosticBundle.java', 'RuntimeDiagnosticSources.java', 'RuntimeTraceFormat.java',
+            'RuntimeLogFiles.java')]
 tests = [root / 'tests/RuntimeDiagnosticBundleTest.java', root / 'tests/RuntimeLogTextTest.java',
-         root / 'tests/InputTraceGateTest.java',root / 'tests/RuntimeTraceFormatTest.java']
+         root / 'tests/InputTraceGateTest.java',root / 'tests/RuntimeTraceFormatTest.java',
+         root / 'tests/RuntimeLogFilesTest.java']
 sources.append(root / 'module/src/main/java/com/jiusis/mistep/InputTraceGate.java')
 correlation = root / 'tests/RuntimeDiagnosticCorrelationTest.java'
 if correlation.exists():
@@ -26,7 +28,7 @@ result = subprocess.run([str(jdk / 'java.exe'), '-cp', str(out),
 commands = {line.split('\t', 1)[0]: base64.b64decode(line.split('\t', 1)[1]).decode()
             for line in result.stdout.splitlines() if '\t' in line}
 print(result.stdout.splitlines()[0])
-for name in ('RuntimeLogTextTest', 'InputTraceGateTest','RuntimeTraceFormatTest'):
+for name in ('RuntimeLogTextTest', 'InputTraceGateTest','RuntimeTraceFormatTest', 'RuntimeLogFilesTest'):
     subprocess.run([str(jdk / 'java.exe'), '-cp', str(out), 'com.jiusis.mistep.' + name], check=True)
 shell = Path(os.environ.get('MISTEP_TEST_BASH') or shutil.which('bash') or
              'C:/Program Files/Git/bin/bash.exe')
@@ -98,6 +100,15 @@ assert 'PRIVATE_BUFFER_METADATA' not in surface
 assert 'SOURCE_TRUNCATED' in commands['12-input-state.txt']
 assert 'SOURCE_TRUNCATED' in commands['14-surface-layers.txt']
 assert 'MiStepRawInput:V' in commands['08-module-logcat.txt']
+assert 'MiStepDrag:V' in commands['08-module-logcat.txt'] and 'MiStepDiagnostics:V' in commands['08-module-logcat.txt']
+assert "'*:S'" in commands['08-module-logcat.txt'] and '28-native-system-logcat.txt' not in commands
+for package in ('com.miui.contentcatcher', 'com.miui.contentextension', 'com.xiaomi.aicr'):
+    # awk 正则里的点写成 [.]，按转义形态核对，避免只匹配到子串。
+    assert package.replace('.', '[.]') in commands['09-crashes.txt'], 'crash filter lost ' + package
+for package in ('com.mi.android.globallauncher', 'com.miui.contentcatcher', 'com.miui.contentextension'):
+    assert package in commands['04-processes.txt'], 'process probe lost ' + package
+assert 'mistep_drag_user' in commands['05-settings.txt']
+print('Production sources cover drag/diagnostics tags, Xiaomi content services and drag user setting')
 print('Production dumpsys filters preserve window ownership, transforms and relative layer context; exclude content')
 for fixture, key in (('input', '12-input-state.txt'), ('surface', '14-surface-layers.txt')):
     many = out / (fixture + '-flood.txt')
@@ -154,3 +165,5 @@ from trace import run as run_trace
 run_trace(root, out, jdk)
 from system_trace import run as run_system_trace
 run_system_trace(root,out,jdk)
+from export_lifecycle import run as run_export_lifecycle
+run_export_lifecycle(root, out, jdk)

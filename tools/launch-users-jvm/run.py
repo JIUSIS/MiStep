@@ -22,7 +22,10 @@ import android.content.*;import de.robv.android.xposed.XposedHelpers;
 public class LaunchUsersRegression {
  static int checks;static void check(boolean b,String m){checks++;if(!b)throw new AssertionError(m);}
  static class Info {int userId;Object token=new Object();boolean ordinary=true;ComponentName baseActivity=new ComponentName("app");Info(int u){userId=u;}}static class Controller {Info mTaskInfo;Controller(int u){mTaskInfo=new Info(u);}}
- static class Slot {int index,taskId=42;boolean occupied=true,parked,frozen,owns=true,closing,carrier;Object taskToken=new Object();String pkg="app";Controller controller;Slot(int i,int u){index=i;controller=new Controller(u);}}
+  void cancelAllSideLaunchPops(){}
+ void cancelSideLaunchPop(Slot slot,boolean restoreSurface){}
+ void beginSideLaunchPopBackdrop(Slot slot){}
+static class Slot {boolean launchPopPending;boolean launchPopDeferCompact;long launchPopGeneration;Object launchPopAnimator;float launchPopFactor=1f;float launchPopAlpha=1f;Object launchPopBackdrop;Object launchPopLease;int index,taskId=42;boolean occupied=true,parked,frozen,owns=true,closing,carrier;Object taskToken=new Object();String pkg="app";Controller controller;Slot(int i,int u){index=i;controller=new Controller(u);}}
  static class QuickApp {ComponentName component=new ComponentName("app");String label="app";}
  static final int ACTIVE=1,SLOT_MAIN=0,SLOT_COUNT=3,SLOT_TOP=4;int scene=ACTIVE,tapped=-1,queued=-1,current;
  boolean transferBusy,taskCellsCovered;Object promotion;Context ctx=new Context();Slot[]slots={new Slot(0,0),new Slot(1,999),new Slot(2,0)};
@@ -34,10 +37,18 @@ public class LaunchUsersRegression {
  static class XposedBridge{static void log(Throwable t){throw new AssertionError(t);}}
  void restoreCarrierToMain(){throw new AssertionError("unexpected carrier");}void finishPendingSuspend(){}
  boolean prepareSideRowTap(Slot s){return true;}
+ boolean fixedCellOutsideLayout(Slot s){return false;} // These fixture tasks all have visible cell positions.
  void swapWithMain(int i){tapped=i;}void captureMainIntoEmptySlot(Slot s){tapped=s.index;}
  void adoptExisting(Slot s,LiveTask task,Runnable done,java.util.function.Consumer<String> failed){tapped=s.index;done.run();}
  void queueSidePromotion(Slot s,boolean desktop){queued=s.index;}void releaseTopTask(boolean front,boolean dismissed,Runnable after){if(!front||!dismissed)throw new AssertionError();tapped=SLOT_TOP;}void scheduleMainCropClear(long t){}static void log(String s){}
-'''+member('private void onSlotTapped(')+member('private boolean sideTaskMatchesUser(')+member('private boolean sideTaskMatchesEntry(')+member('private void launchQuick(')+member('private void openSettingsInMain(')+member('private void promoteSideTaskForDesktopLaunch(')+member('private LiveTask findPackageTask(String pkg, ComponentName entry)')+'''
+ WorkspaceOptions workspaceOptions=WorkspaceOptions.DEFAULT;boolean quickLaunchRouting,mainSideAnimating;long sceneEpoch;
+ static class Main{void post(Runnable r){}}Main main=new Main();
+ boolean executeOnShell(Runnable r){return false;}
+ LiveTask findMainTask()throws Exception{return null;}
+ void resolveQuickLaunch(long epoch,QuickApp entry,android.content.Intent launch,LiveTask task,boolean failed){}
+ boolean launchQuickIntoSideSlot(Slot slot,android.content.Intent launch,String label,long epoch){return false;}
+ Slot firstEmptyQuickSideSlot(){return null;}
+'''+member('private void onSlotTapped(')+member('private boolean sideTaskMatchesUser(')+member('private boolean sideTaskMatchesEntry(')+member('private void launchQuick(')+member('private Intent quickLaunchIntent(')+member('private boolean promoteRunningQuick(')+member('private void launchQuickFallbackMain(')+member('private void openSettingsInMain(')+member('private void promoteSideTaskForDesktopLaunch(')+member('private LiveTask findPackageTask(String pkg, ComponentName entry)')+'''
  public static void main(String[]args)throws Exception{
   var h=new LaunchUsersRegression();h.launchQuick(new QuickApp());check(h.tapped==2&&h.ctx.launches==0,"owner shortcut selected clone or relaunched owner");
   h=new LaunchUsersRegression();h.slots[2].occupied=false;h.launchQuick(new QuickApp());check(h.tapped==-1&&h.ctx.launches==1,"clone captured owner shortcut");
@@ -74,5 +85,5 @@ paths=[]
 for name,text in files.items():
     p=out/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(text,encoding='utf-8');paths.append(str(p))
 jdk=Path(os.environ['MISTEP_JAVA_BIN'])
-subprocess.run([str(jdk/'javac.exe'),'-encoding','UTF-8','--release','17','-d',str(out),*paths,str(src/'DesktopIconLaunchPolicy.java'),str(src/'TaskLaunchIdentity.java'),str(src/'TaskUserPolicy.java')],check=True)
+subprocess.run([str(jdk/'javac.exe'),'-encoding','UTF-8','--release','17','-d',str(out),*paths,str(src/'DesktopIconLaunchPolicy.java'),str(src/'HomePackages.java'),str(src/'TaskLaunchIdentity.java'),str(src/'TaskUserPolicy.java'),str(src/'WorkspaceOptions.java'),str(src/'QuickAppLaunchPolicy.java')],check=True)
 subprocess.run([str(jdk/'java.exe'),'-cp',str(out),'com.jiusis.mistep.LaunchUsersRegression'],check=True)

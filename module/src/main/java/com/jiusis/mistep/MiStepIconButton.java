@@ -9,16 +9,24 @@ import android.view.View;
 
 /** Toolbar icons keep their touch target without painting a button plate. */
 final class MiStepIconButton extends View {
-    static final int SETTINGS = 0, EXIT = 1, PREVIOUS = 2, NEXT = 3, CLIPBOARD = 4,
+    static final int SETTINGS = 0, EXIT = 1, MAIN_LEFT = 2, MAIN_RIGHT = 3, CLIPBOARD = 4,
             TORCH = 5, SCREENSHOT = 6, RECORD = 7, CLEAR = 8, DELETE = 9, CLOSE = 10,
-            TOOLS = 11, PORTRAIT_TASK = 12;
+            TOOLS = 11, PORTRAIT_TASK = 12, FOLDER = 13, WORDS = 14, ADD = 15;
     private final int icon;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final MiStepControlsIcon controlsIcon;
     private boolean exitLeft;
+    private Integer tint;
+    private int capsuleEdge;
 
     MiStepIconButton(Context context, int icon, String description) {
+        this(context, icon, description, false);
+    }
+
+    MiStepIconButton(Context context, int icon, String description, boolean toolbar) {
         super(context);
         this.icon = icon;
+        controlsIcon = toolbar ? new MiStepControlsIcon(icon) : null;
         paint.setColor(HyperOsStyle.textPrimary(context));
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeCap(Paint.Cap.ROUND);
@@ -35,20 +43,61 @@ final class MiStepIconButton extends View {
         invalidate();
     }
 
+    void setTint(int color) {
+        tint = color;
+        invalidate();
+    }
+
+    void setCapsuleEdge(int edge) {
+        if (capsuleEdge == edge) return;
+        capsuleEdge = edge;
+        invalidate();
+    }
+
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
+        if (controlsIcon != null) {
+            float size = Math.min(HyperOsStyle.dp(getContext(), 17.5f),
+                    Math.min(getWidth(), getHeight()) * .86f);
+            float halfInk = controlsIcon.inkWidth(size) * .5f;
+            float inset = capsuleEdge == 0 ? 0f : CapsuleContent.inset(getHeight(), getHeight(),
+                    getHeight() * .5f, HyperOsStyle.dp(getContext(), 2f),
+                    controlsIcon.inkHeight(size) * .5f);
+            float x = CapsuleContent.fitCenter(getWidth() * .5f,
+                    capsuleEdge > 0 ? inset : 0f, getWidth() - (capsuleEdge < 0 ? inset : 0f), halfInk);
+            controlsIcon.drawAt(canvas, x, getHeight() * .5f, size,
+                    tint != null ? tint : ControlCenterInk.primary(HyperOsStyle.textPrimary(getContext())),
+                    icon == MAIN_RIGHT || icon == EXIT && exitLeft);
+            return;
+        }
         int save = canvas.save();
         float size = Math.min(HyperOsStyle.dp(getContext(), 23f), Math.min(getWidth(), getHeight()) * .84f);
         canvas.translate((getWidth() - size) / 2f, (getHeight() - size) / 2f);
         canvas.scale(size / 24f, size / 24f);
         paint.setStyle(Paint.Style.STROKE);
-        paint.setColor(HyperOsStyle.textPrimary(getContext()));
+        paint.setColor(tint != null ? tint : HyperOsStyle.textPrimary(getContext()));
         paint.setStrokeWidth(1.8f);
-        if (icon == TOOLS) {
+        if (icon == ADD) {
+            canvas.drawLine(5, 12, 19, 12, paint);
+            canvas.drawLine(12, 5, 12, 19, paint);
+        } else if (icon == TOOLS) {
             for (int row = 0; row < 2; row++) for (int column = 0; column < 2; column++) {
                 float x = 4f + column * 9f, y = 4f + row * 9f;
                 canvas.drawRoundRect(x, y, x + 6f, y + 6f, 1f, 1f, paint);
             }
+        } else if (icon == FOLDER) {
+            Path folder = new Path();
+            folder.moveTo(3, 19); folder.lineTo(3, 5); folder.lineTo(10, 5);
+            folder.lineTo(12, 7); folder.lineTo(21, 7); folder.lineTo(21, 19);
+            folder.close();
+            canvas.drawPath(folder, paint);
+        } else if (icon == WORDS) {
+            canvas.drawLine(6, 6, 18, 6, paint);
+            canvas.drawLine(12, 6, 12, 15, paint);
+            canvas.drawLine(9, 15, 15, 15, paint);
+            canvas.drawLine(5, 20, 8, 20, paint);
+            canvas.drawLine(11, 20, 14, 20, paint);
+            canvas.drawLine(17, 20, 20, 20, paint);
         } else if (icon == PORTRAIT_TASK) {
             canvas.drawRoundRect(6, 2.5f, 18, 21.5f, 1.5f, 1.5f, paint);
             canvas.drawLine(10, 18.5f, 14, 18.5f, paint);
@@ -129,12 +178,13 @@ final class MiStepIconButton extends View {
             canvas.drawLine(9, 5, 19, 5, paint);
             canvas.drawLine(19, 5, 19, 15, paint);
         } else {
-            if (icon == NEXT) canvas.scale(-1, 1, 12, 12);
+            if (icon == MAIN_RIGHT) canvas.scale(-1, 1, 12, 12);
             Path chevron = new Path();
             chevron.moveTo(15, 5);
             chevron.lineTo(8, 12);
             chevron.lineTo(15, 19);
             canvas.drawPath(chevron, paint);
+            if (icon == MAIN_LEFT || icon == MAIN_RIGHT) canvas.drawLine(8, 12, 20, 12, paint);
         }
         canvas.restoreToCount(save);
     }

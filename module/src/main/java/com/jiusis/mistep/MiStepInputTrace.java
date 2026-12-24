@@ -110,6 +110,10 @@ final class MiStepInputTrace {
 
     static synchronized void stop() { finish(GATE.generation()); }
 
+    static void cornerDecision(String decision) {
+        if (active()) line("corner-decision " + decision + " " + MiStepStatusBar.cornerStateForTrace());
+    }
+
     private static synchronized void line(String text) {
         long now = SystemClock.uptimeMillis();
         if (!GATE.take(now)) return;
@@ -197,7 +201,7 @@ final class MiStepInputTrace {
         hook(cl, "com.android.systemui.navigationbar.gestural.EdgeBackGestureHandler",
                 "handleMotionEvent", "native-edge-back-handle");
         try {
-            Class<?> util = XposedHelpers.findClass("com.android.wm.shell.shared.TransitionUtil", cl);
+            Class<?> util = ShellCompat.transitionUtil(cl);
             retain(XposedBridge.hookAllMethods(util, "newTarget", new TraceHook() {
                 @Override protected void after(MethodHookParam p) {
                     int offset = MiStepRecentsWallpaper.argumentOffset(p.args);

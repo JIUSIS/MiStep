@@ -18,10 +18,12 @@ final class WallpaperCropDrawable extends Drawable {
     private final Bitmap wallpaper;
     private final Paint bitmapPaint = new Paint(7);
     private final Paint tintPaint = new Paint();
-    private final Rect source = new Rect();
+    private final Rect destination = new Rect();
     private RectF mainHole;
 
     void setMainHole(RectF hole) {
+        // 同值短路，避免稳态或无挖孔动画帧反复触发全屏壁纸重绘。
+        if (hole == null ? mainHole == null : hole.equals(mainHole)) return;
         mainHole = hole == null ? null : new RectF(hole);
         invalidateSelf();
     }
@@ -48,19 +50,6 @@ final class WallpaperCropDrawable extends Drawable {
         invalidateSelf();
     }
 
-    /** Main-thread offscreen rendering only; retain the live View's source without invalidating it. */
-    void withScreenOrigin(int x, int y, Runnable draw) {
-        int oldX = screenX, oldY = screenY;
-        try {
-            screenX = x;
-            screenY = y;
-            draw.run();
-        } finally {
-            screenX = oldX;
-            screenY = oldY;
-        }
-    }
-
     @Override // android.graphics.drawable.Drawable
     public void draw(Canvas canvas) {
         Rect bounds = getBounds();
@@ -68,11 +57,15 @@ final class WallpaperCropDrawable extends Drawable {
             return;
         }
         int saved = canvas.save();
+        canvas.clipRect(bounds);
         if (mainHole != null) canvas.clipOutRect(
                 bounds.left + mainHole.left - screenX, bounds.top + mainHole.top - screenY,
                 bounds.left + mainHole.right - screenX, bounds.top + mainHole.bottom - screenY);
-        this.source.set(Math.round((this.screenX * this.wallpaper.getWidth()) / this.screenWidth), Math.round((this.screenY * this.wallpaper.getHeight()) / this.screenHeight), Math.round(((this.screenX + bounds.width()) * this.wallpaper.getWidth()) / this.screenWidth), Math.round(((this.screenY + bounds.height()) * this.wallpaper.getHeight()) / this.screenHeight));
-        canvas.drawBitmap(this.wallpaper, this.source, new RectF(bounds), this.bitmapPaint);
+        // 各段沿用整屏的采样坐标，避免分段取整后在格缝处错位。
+        int left = bounds.left - screenX;
+        int top = bounds.top - screenY;
+        destination.set(left, top, left + screenWidth, top + screenHeight);
+        canvas.drawBitmap(wallpaper, null, destination, bitmapPaint);
         if ((this.tint >>> 24) != 0) {
             canvas.drawRect(bounds, this.tintPaint);
         }

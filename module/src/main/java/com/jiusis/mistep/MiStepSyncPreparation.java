@@ -54,7 +54,7 @@ final class MiStepSyncPreparation {
             if ("toString".equals(method.getName())) return "MiStepBackgroundSync";
             if ("runWithTransaction".equals(method.getName())) {
                 try {
-                    ((SurfaceControl.Transaction) args[0]).addTransactionCommittedListener(ui, () -> {
+                    MiStepTransactionCommit.add(args[0], ui, () -> {
                         if (completed.compareAndSet(false, true)) ready.run();
                     });
                 } catch (Throwable error) {

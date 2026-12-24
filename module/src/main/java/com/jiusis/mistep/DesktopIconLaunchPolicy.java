@@ -1,7 +1,6 @@
 package com.jiusis.mistep;
 
 final class DesktopIconLaunchPolicy {
-    private static final String LAUNCHER = "com.miui.home";
     private static final String ACTION_MAIN = "android.intent.action.MAIN";
 
     private DesktopIconLaunchPolicy() {}
@@ -28,9 +27,10 @@ final class DesktopIconLaunchPolicy {
 
     static String packageForLauncherEntry(String callerPackage, String action,
             boolean launcherCategory, String componentPackage) {
-        if (!LAUNCHER.equals(callerPackage) || !ACTION_MAIN.equals(action)
+        // 桌面按运行时默认桌面识别，兼容小米桌面、POCO 全球桌面与第三方桌面。
+        if (!HomePackages.isHome(callerPackage) || !ACTION_MAIN.equals(action)
                 || !launcherCategory || componentPackage == null || componentPackage.isEmpty()
-                || LAUNCHER.equals(componentPackage)) return null;
+                || HomePackages.isHome(componentPackage)) return null;
         return componentPackage;
     }
 

@@ -32,4 +32,19 @@ final class ZoomCommand {
     private static float[] identity() {
         return new float[]{1f, 0f, 0f};
     }
+
+    static boolean isZoomed(String command) {
+        if (command == null) return false;
+        String trimmed = command.trim();
+        if (trimmed.isEmpty()) return false;
+        String[] parts = trimmed.split("\\s+");
+        int index = "anim".equals(parts[0]) ? 1 : 0;
+        if (index >= parts.length) return false;
+        try {
+            float scale = Float.parseFloat(parts[index]);
+            return Float.isFinite(scale) && scale > 0f && scale < 1f;
+        } catch (NumberFormatException invalid) {
+            return false;
+        }
+    }
 }

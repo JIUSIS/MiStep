@@ -11,6 +11,7 @@ ns = {'__file__': str(phone), '__name__': 'fixture'}
 exec(compile(phone.read_text(encoding='utf-8').split('sources=' + '[]')[0], str(phone), 'exec'), ns)
 FILES = ns['FILES'].copy()
 ANIMATION_FILES = {
+'android/os/Build.java': '''package android.os;public class Build{public static class VERSION{public static int SDK_INT=35;}}''',
 'android/graphics/Point.java': '''package android.graphics;public class Point{public int x,y;public Point(){}public Point(Point p){x=p.x;y=p.y;}}''',
 'android/content/Context.java': '''package android.content;import android.content.res.Resources;public class Context{public Resources resources=new Resources();public Resources getResources(){return resources;}}''',
 'android/content/res/Resources.java': '''package android.content.res;public class Resources{public boolean missing;public String name,type,pkg;public int getIdentifier(String n,String t,String p){name=n;type=t;pkg=p;return missing?0:27;}}''',

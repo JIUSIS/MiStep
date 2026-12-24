@@ -17,6 +17,16 @@ Android SDK、Build Tools、NDK、JDK 和 LSPosed 由使用者另行准备，保
 
 本项目包含对系统接口和行为的适配，未上传小米、锤子等厂商 ROM、APK、反编译类或研究采集材料。产品名、服务名与商标属于各自权利人。
 
+## OneStepLite 传送门适配
+
+小米 ContentCatcher、传送门、原生拖动输入交接和 AICR 识字协议的适配依据
+OneStepLite `v1.1.4`（`ca1082c7544e7ec256a2b6d496381a9200cf91b5`）。
+另核对 `11f3d91d85620c66c1e79419c38edb2f44690ac4` 的临时媒体清理改动。
+原作版权归 JIUSIS 及相关贡献者。Mi Step 使用自己的工作区、分词面板与
+拖放投递，新增澎湃 OS 2 `InputChannel` 入口及原触摸和任务身份校验。
+涉及 OneStepLite 的移植部分保留
+`LicenseRef-OneStepLite-NC-SA-1.0`，[上游源码与许可](https://github.com/ZeroHomers0/OneStepLite/tree/ca1082c7544e7ec256a2b6d496381a9200cf91b5)。
+
 ## Mi Step 自有内容
 
 Mi Step 原创部分采用 [Mi Step 非商用共享源码许可 1.0](LICENSE)，

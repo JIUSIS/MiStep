@@ -94,7 +94,7 @@ final class HomeTransitionMagnification {
                         || XposedHelpers.getIntField(target, "mWindowingMode") != 1
                         || !Boolean.TRUE.equals(XposedHelpers.getObjectField(target, "mVisible"))
                         || XposedHelpers.callMethod(container, "getDisplayContent") != display
-                        || !Boolean.TRUE.equals(XposedHelpers.callMethod(task, "isForceTranslucent")))
+                        || !MiStepSideRoleChange.isSide(task))
                     return false;
                 collectedTask = task;
                 collectedContainer = container;

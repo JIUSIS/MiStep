@@ -2,10 +2,12 @@ package com.jiusis.mistep;
 
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
-import android.graphics.drawable.LayerDrawable;
+import android.text.TextUtils;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
@@ -19,15 +21,20 @@ final class MiStepTopBar extends FrameLayout {
     private ControlsHeader tabletHeader;
     private WorkspaceOptions options = WorkspaceOptions.DEFAULT;
     private final QuickAppRail quickRail;
+    private final View dockBase;
     private final QuickAppPicker appPicker = new QuickAppPicker();
+    private final MiStepControlSurface.Backdrop controlBackdrop =
+            new MiStepControlSurface.Backdrop();
     private List<QuickApp> availableApps;
     private final MiStepControlCenter controlCenter;
     private boolean mainOnRight;
+    private Object directionOwner;
     private int statusBarInset;
     private TopBarGeometry geometry;
     private List<Rect> cutoutBounds = java.util.Collections.emptyList();
-    private Bitmap glassWallpaper;
+    private Bitmap glassWallpaper, backgroundWallpaper;
     private int glassWidth, glassHeight;
+    private float wallpaperLuma = .5f;
     private int tabletHeaderHeight;
     private android.animation.ValueAnimator tabletToolsAnimator;
     private float tabletToolsProgress = 1f;
@@ -36,9 +43,12 @@ final class MiStepTopBar extends FrameLayout {
 
     interface Listener {
         void onOpenSettings();
+        void onMoveMain(boolean right);
         void onOpenClipboard();
         void onToggleTorch();
         void onScreenshot();
+        /** 长按截图按钮：主动框选主窗（短按仍是系统截屏）。 */
+        void onCropMain();
         void onScreenRecord();
         void onDragEnd(MotionEvent event);
         void onDragMove(MotionEvent event);
@@ -48,26 +58,38 @@ final class MiStepTopBar extends FrameLayout {
         boolean canCustomizeApps();
         void onOpenLandscape();
         default void onTaskCellsCovered(boolean covered) {}
+        /** Dock 上的运行中圆点：应用是否正占着某块任务区。 */
+        default boolean isAppRunning(QuickApp app) { return false; }
     }
 
     MiStepTopBar(Context context, MiStepLayout layout, List<QuickApp> apps, Listener listener) {
         super(context);
         this.listener = listener;
         mainOnRight = layout.mainOnRight;
-        setBackground(HyperOsStyle.topBackground(context));
+        setBackground(backdropFor(getContext()));
         setClipChildren(false);
         setClipToPadding(false);
         header = new ControlsHeader(context);
         addView(header, new FrameLayout.LayoutParams(-1, 1));
         availableApps = new java.util.ArrayList<>(apps);
+        // Dock 底座独立于图标行：90° 翻转时底座留在原地，分享栏背面共用同一块玻璃。
+        dockBase = new View(context);
+        MiStepControlSurface base = new MiStepControlSurface(dockBase, controlBackdrop);
+        base.setRadiusPx(HyperOsStyle.dp(context, DockGeometry.RADIUS_DP));
+        base.setTone(MiStepControlSurface.Tone.NEUTRAL);
+        dockBase.setBackground(base);
+        dockBase.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        addView(dockBase, new FrameLayout.LayoutParams(-1, 1));
         quickRail = new QuickAppRail(context, QuickAppPins.arrange(context, availableApps), new QuickAppRail.Listener() {
             public void onLaunch(QuickApp app) { listener.onLaunch(app); }
+            public boolean isRunning(QuickApp app) { return listener.isAppRunning(app); }
             public void onCustomize() {
                 if (!listener.canCustomizeApps()) return;
+                controlCenter.closeTilePicker();
                 MiStepClipboard.get(getContext()).close();
                 MiStepScanner.closeImmediately();
                 try {
-                    appPicker.show(getContext(), availableApps, glassWallpaper, glassWidth, glassHeight,
+                    appPicker.show(getContext(), availableApps,
                             () -> quickRail.setApps(QuickAppPins.arrange(getContext(), availableApps)));
                 } catch (Throwable unavailable) {
                     appPicker.close();
@@ -78,15 +100,31 @@ final class MiStepTopBar extends FrameLayout {
             }
         });
         addView(quickRail, new FrameLayout.LayoutParams(-1, 1));
-        controlCenter = new MiStepControlCenter(context);
+        controlCenter = new MiStepControlCenter(context, this, controlBackdrop);
         addView(controlCenter, new FrameLayout.LayoutParams(-1, 1));
+        refreshInk();
     }
 
     void setMainOnRight(boolean right) {
         if (mainOnRight == right) return;
         mainOnRight = right;
-        header.swap.setRight(right);
-        if (tabletHeader != null) tabletHeader.swap.setRight(right);
+        header.swap.confirm(right);
+        if (tabletHeader != null) tabletHeader.swap.confirm(right);
+    }
+
+    /** 翻边起飞瞬间开始同拍镜像；落位 applyMainLayout 到同目标时只确认，不重播。 */
+    void beginDirectionFlip(Object owner, boolean right, long totalMs) {
+        directionOwner = owner;
+        header.swap.steer(right, totalMs);
+        if (tabletHeader != null) tabletHeader.swap.steer(right, totalMs);
+    }
+
+    void cancelDirectionFlip(Object owner, boolean original) {
+        if (owner == null || owner != directionOwner) return;
+        directionOwner = null;
+        mainOnRight = original;
+        header.swap.revert(original);
+        if (tabletHeader != null) tabletHeader.swap.revert(original);
     }
 
     void applyOptions(WorkspaceOptions options) {
@@ -111,7 +149,9 @@ final class MiStepTopBar extends FrameLayout {
         setBackground(null);
         header.setVisibility(View.GONE);
         tabletHeader = new ControlsHeader(getContext(), tools);
+        tabletHeader.setDragHint(header.dragHint);
         applyHeaderOptions(tabletHeader);
+        tabletHeader.applyInk();
         requestLayout();
         return tabletHeader;
     }
@@ -122,8 +162,7 @@ final class MiStepTopBar extends FrameLayout {
         tabletHeader = null;
         tabletHeaderHeight = 0;
         tabletToolsProgress = 1f;
-        if (glassWallpaper != null) setWallpaperBackdrop(glassWallpaper, glassWidth, glassHeight);
-        else setBackground(HyperOsStyle.topBackground(getContext()));
+        setBackground(backdropFor(getContext()));
         renderTabletTools();
         header.setVisibility(View.VISIBLE);
         requestLayout();
@@ -192,35 +231,46 @@ final class MiStepTopBar extends FrameLayout {
         return super.dispatchTouchEvent(event);
     }
 
-    void stepApp(int direction) { quickRail.stepAndLaunch(direction); }
-
     void setQuickApps(List<QuickApp> apps) {
         availableApps = new java.util.ArrayList<>(apps);
         quickRail.setApps(QuickAppPins.arrange(getContext(), availableApps));
     }
 
-    void closeQuickAppPicker() { appPicker.close(); }
+    void closeQuickAppPicker() {
+        appPicker.close();
+        controlCenter.closeTilePicker();
+    }
 
-    void toggleClipboard(Bitmap backdrop, int screenWidth, int screenHeight) {
+    boolean canCustomizeControls() { return isShown() && listener.canCustomizeApps(); }
+
+    void runControlAction(int action) {
+        switch (action) {
+            case WorkspaceOptions.TORCH -> listener.onToggleTorch();
+            case WorkspaceOptions.SCREENSHOT -> listener.onScreenshot();
+            case WorkspaceOptions.SCREEN_RECORD -> listener.onScreenRecord();
+            case WorkspaceOptions.CLIPBOARD -> listener.onOpenClipboard();
+        }
+    }
+
+    void toggleClipboard(boolean dragEnabled, Runnable onDragStarted) {
         if (geometry == null) return;
-        MiStepScanner.close();
-        Rect area = new Rect(geometry.edge, geometry.blankTop,
-                Math.max(geometry.edge, getWidth() - geometry.edge), geometry.blankBottom);
-        MiStepClipboard.get(getContext()).toggle(this, area, backdrop, screenWidth, screenHeight);
+        closeQuickAppPicker();
+        MiStepScanner.closeImmediately();
+        MiStepClipboard.get(getContext()).toggle(this, dragEnabled, onDragStarted);
     }
 
     @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
         renderTabletTools();
         if (oldw > 0 && (w != oldw || h != oldh)) {
-            appPicker.close();
+            closeQuickAppPicker();
             MiStepClipboard.get(getContext()).close();
             MiStepScanner.closeImmediately();
         }
     }
 
     @Override protected void onDetachedFromWindow() {
-        appPicker.close();
+        closeQuickAppPicker();
         cancelTabletToolsAnimation();
         if (tabletHeader != null) tabletHeader.swap.settle(mainOnRight);
         header.swap.settle(mainOnRight);
@@ -231,7 +281,7 @@ final class MiStepTopBar extends FrameLayout {
 
     @Override protected void onVisibilityChanged(View changedView, int visibility) {
         super.onVisibilityChanged(changedView, visibility);
-        if (appPicker != null && !isShown()) appPicker.close();
+        if (controlCenter != null && !isShown()) closeQuickAppPicker();
     }
 
     void setStatusBarInset(int value) {
@@ -262,6 +312,10 @@ final class MiStepTopBar extends FrameLayout {
         r.height = geometry.railHeight;
         r.topMargin = geometry.railTop;
         r.leftMargin = r.rightMargin = geometry.edge;
+        FrameLayout.LayoutParams d = (FrameLayout.LayoutParams) dockBase.getLayoutParams();
+        d.height = geometry.railHeight;
+        d.topMargin = geometry.railTop;
+        d.leftMargin = d.rightMargin = geometry.edge;
         FrameLayout.LayoutParams c = (FrameLayout.LayoutParams) controlCenter.getLayoutParams();
         c.width = geometry.controlWidth;
         c.height = Math.max(1, geometry.blankBottom - geometry.blankTop);
@@ -271,38 +325,87 @@ final class MiStepTopBar extends FrameLayout {
         super.onMeasure(widthSpec, heightSpec);
     }
 
-    void setWallpaperBackdrop(Bitmap bitmap, int width, int height) {
+    /**
+     * 顶栏兜底底色：原生液态玻璃档留空，让宿主顶条的清晰壁纸透上来（否则盖住真玻璃）；
+     * 其余档铺壁纸裁片，保证任何一帧都不露黑底。
+     */
+    private Drawable backdropFor(Context context) {
+        if (MiStepLiquidGlass.tier() == LiquidGlassSpec.TIER_NATIVE) return null;
+        if (backgroundWallpaper != null && !backgroundWallpaper.isRecycled())
+            return new WallpaperCropDrawable(backgroundWallpaper, glassWidth,
+                glassHeight, 0, 0, HyperOsStyle.topWallpaperTint(context));
+        return HyperOsStyle.topBackground(context);
+    }
+
+    void setWallpaperBackdrop(Bitmap bitmap, Bitmap background, int width, int height) {
         if (bitmap == null || bitmap.isRecycled()) return;
+        if (glassWallpaper != bitmap)
+            wallpaperLuma = WallpaperInk.sampleTopBand(bitmap.getWidth(), bitmap.getHeight(), bitmap::getPixel);
         glassWallpaper = bitmap; glassWidth = width; glassHeight = height;
-        controlCenter.setWallpaper(bitmap, width, height);
+        backgroundWallpaper = background;
+        controlBackdrop.set(bitmap, width, height);
+        refreshInk();
         if (tabletHeaderHeight > 0) { setBackground(null); return; }
-        setBackground(new LayerDrawable(new Drawable[]{
-                new WallpaperCropDrawable(bitmap, width, height, 0, 0,
-                        HyperOsStyle.topWallpaperTint(getContext())),
-                HyperOsStyle.topWallpaperWash(getContext())}));
+        setBackground(backdropFor(getContext()));
+    }
+
+    MiStepControlSurface.Backdrop controlBackdrop() { return controlBackdrop; }
+
+    /** 快捷栏槽位：分享栏原地翻转时与之互换。 */
+    View quickRailView() { return quickRail; }
+
+    @Override protected void onConfigurationChanged(android.content.res.Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        refreshInk();
+        setBackground(tabletHeaderHeight > 0 ? null : backdropFor(getContext()));
+    }
+
+    private void refreshInk() {
+        ControlCenterInk.setLight(WallpaperInk.lightInk(HyperOsStyle.dark(getContext()), wallpaperLuma));
+        header.applyInk();
+        if (tabletHeader != null) tabletHeader.applyInk();
+        controlCenter.applyInk();
+        controlCenter.onWallpaperBackdropChanged();
+        dockBase.invalidate();
+        quickRail.invalidate();
+        MiStepScanner.refreshAppearance(this);
+    }
+
+    /** 拖拽期间把标题换成落点提示，结束后恢复；不改动按钮行。 */
+    void setDragHint(String text) {
+        if (header != null) header.setDragHint(text);
+        if (tabletHeader != null) tabletHeader.setDragHint(text);
     }
 
     void scannerBubble(View anchor, String title, java.util.function.IntConsumer selected) {
         if (geometry == null) return;
         MiStepClipboard.get(getContext()).close();
-        Rect area = controlCenter.codeBounds();
-        area.offset(controlCenter.getLeft(), controlCenter.getTop());
-        MiStepScanner.bubble(this, anchor, area, glassWallpaper,
-                glassWidth, glassHeight, title, selected);
-    }
-
-    void coverCodeButtons(boolean covered, boolean animate) {
-        controlCenter.coverCodeButtons(covered, animate);
+        closeQuickAppPicker();
+        controlCenter.showCodeMenu(anchor, title, selected);
     }
 
     private final class ControlsHeader extends FrameLayout {
         final TextView title;
-        final MiStepIconButton exit, settings, clipboard, previous, next, torch, shot, record;
+        private String dragHint;
+
+        void setDragHint(String text) {
+            String next = text == null || text.isBlank() ? null : text;
+            if (java.util.Objects.equals(next, dragHint)) return;
+            dragHint = next;
+            title.setText(next == null ? "Mi Step" : next);
+            title.setContentDescription(next != null ? next : titleDescription());
+            title.setVisibility(next != null && compact ? View.INVISIBLE : View.VISIBLE);
+            requestLayout();
+        }
+        final MiStepIconButton exit, settings, clipboard, moveLeft, moveRight, torch, shot, record;
         final MiStepIconButton[] buttons, swapButtons;
         final MiStepIconButton tools;
         final TopBarSwapAnimation swap;
         private final boolean compact;
-        private int edge, buttonWidth, titleInset;
+        /** Floating title capsule; shares the tile material and its wallpaper sample. */
+        private final MiStepControlSurface capsule;
+        private final RectF well = new RectF();
+        private int edge, buttonWidth, titleInset, titleSlot;
         private boolean layoutMainOnRight = mainOnRight;
         private Runnable afterSwapLayout;
 
@@ -315,31 +418,38 @@ final class MiStepTopBar extends FrameLayout {
             compact = toggleTools != null;
             setClipChildren(false);
             setClipToPadding(false);
-            title = new TextView(context);
+            setWillNotDraw(false);
+            capsule = new MiStepControlSurface(this, controlBackdrop());
+            title = new CapsuleLabel(context, 0f, 4f);
             title.setText("Mi Step");
             title.setTextColor(HyperOsStyle.textPrimary(context));
             title.setGravity(android.view.Gravity.CENTER);
             title.setSingleLine(true);
             title.setIncludeFontPadding(false);
-            title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-            title.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            title.setTypeface(Typeface.create(Typeface.DEFAULT, 600, false));
+            title.setEllipsize(TextUtils.TruncateAt.END);
             title.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
-            title.setContentDescription(compact ? "Mi Step，点按选择竖向窗口应用"
-                    : "Mi Step，双指上下滑动翻转顶部，点按打开横屏窗口");
+            title.setContentDescription(titleDescription());
             title.setOnClickListener(view->listener.onOpenLandscape());
             addView(title);
             exit = button(MiStepIconButton.EXIT, "退出 Mi Step", listener::onExit);
             settings = button(MiStepIconButton.SETTINGS, "打开系统设置", listener::onOpenSettings);
             clipboard = button(MiStepIconButton.CLIPBOARD, "剪贴板历史", listener::onOpenClipboard);
-            previous = button(MiStepIconButton.PREVIOUS, "上一个快捷应用", () -> stepApp(-1));
-            next = button(MiStepIconButton.NEXT, "下一个快捷应用", () -> stepApp(1));
+            moveLeft = button(MiStepIconButton.MAIN_LEFT, WorkspaceOptions.label(WorkspaceOptions.MAIN_LEFT),
+                    () -> listener.onMoveMain(false));
+            moveRight = button(MiStepIconButton.MAIN_RIGHT, WorkspaceOptions.label(WorkspaceOptions.MAIN_RIGHT),
+                    () -> listener.onMoveMain(true));
             torch = button(MiStepIconButton.TORCH, "手电筒", listener::onToggleTorch);
             shot = button(MiStepIconButton.SCREENSHOT, "截图", listener::onScreenshot);
+            shot.setOnLongClickListener(v -> {
+                listener.onCropMain();
+                return true;
+            });
             record = button(MiStepIconButton.RECORD, "录屏", listener::onScreenRecord);
-            buttons = new MiStepIconButton[]{exit, settings, clipboard, previous, next, torch, shot, record};
+            buttons = new MiStepIconButton[]{exit, settings, clipboard, moveLeft, moveRight, torch, shot, record};
             tools = compact ? button(MiStepIconButton.TOOLS, "展开或收起工具", toggleTools) : null;
             swapButtons = compact
-                    ? new MiStepIconButton[]{exit, settings, clipboard, previous, next, torch, shot, record, tools}
+                    ? new MiStepIconButton[]{exit, settings, clipboard, moveLeft, moveRight, torch, shot, record, tools}
                     : buttons;
             exit.setExitLeft(mainOnRight);
             swap = new TopBarSwapAnimation(new TopBarSwapAnimation.Target() {
@@ -374,12 +484,52 @@ final class MiStepTopBar extends FrameLayout {
             }, mainOnRight);
         }
 
+        private String titleDescription() {
+            return compact ? "Mi Step，点按选择竖向窗口应用"
+                    : "Mi Step，双指上下滑动翻转顶部，点按打开横屏窗口";
+        }
+
         private MiStepIconButton button(int icon, String label, Runnable action) {
-            MiStepIconButton view = new MiStepIconButton(getContext(), icon, label);
+            MiStepIconButton view = new MiStepIconButton(getContext(), icon, label, true);
             view.setTooltipText(label);
             view.setOnClickListener(v -> action.run());
             addView(view);
             return view;
+        }
+
+        @Override protected void onSizeChanged(int w, int h, int oldWidth, int oldHeight) {
+            super.onSizeChanged(w, h, oldWidth, oldHeight);
+            updateWell(w, h);
+        }
+
+        @Override protected void onConfigurationChanged(android.content.res.Configuration config) {
+            super.onConfigurationChanged(config);
+            applyInk();
+            updateWell(getWidth(), getHeight());
+            invalidate();
+        }
+
+        void applyInk() {
+            int ink = ControlCenterPalette.surfaceInk(getContext());
+            title.setTextColor(ink);
+            for (MiStepIconButton button : buttons) button.setTint(ink);
+            if (tools != null) tools.setTint(ink);
+            invalidate();
+        }
+
+        /** 通栏悬浮胶囊：八个工具键与中央标题共用一颗玻璃，左右对齐 edge、上下用满行高。 */
+        private void updateWell(int w, int h) {
+            well.set(ControlCenterCapsule.barLeft(edge), 0,
+                    ControlCenterCapsule.barRight(edge, w), h);
+            capsule.setRadiusPx(ControlCenterCapsule.radius(h));
+            capsule.setBounds((int) well.left, (int) well.top, (int) well.right, (int) well.bottom);
+            capsule.attach();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            if (well.isEmpty()) return;
+            capsule.draw(canvas);
         }
 
         @Override protected void onMeasure(int widthSpec, int heightSpec) {
@@ -388,27 +538,36 @@ final class MiStepTopBar extends FrameLayout {
             if (compact) {
                 float density = getResources().getDisplayMetrics().density;
                 edge = Math.max(2, Math.round(8f * density));
+                // 紧凑模式沿用原动态公式，工具键触区不因标题槽缩水。
                 buttonWidth = Math.max(1, Math.min(Math.round(44f * density),
                         (width - 2 * edge - Math.round(100f * density)) / 10));
                 titleInset = edge + 5 * buttonWidth;
+                titleSlot = Math.max(1, width - 2 * titleInset);
             } else {
                 edge = geometry.edge;
                 buttonWidth = geometry.buttonWidth;
+                titleSlot = geometry.titleSlot;
                 titleInset = geometry.titleInset;
             }
             int titleWidth = Math.max(1, width - 2 * titleInset);
-            float preferred = 21f * getResources().getDisplayMetrics().scaledDensity;
-            title.getPaint().setTextSize(preferred);
-            float textWidth = title.getPaint().measureText("Mi Step");
+            float preferred = (dragHint == null ? 15.5f : 13.5f)
+                    * getResources().getDisplayMetrics().scaledDensity;
+            float currentSize = Math.max(1f, title.getPaint().getTextSize());
+            float ratio = preferred / currentSize;
+            float textWidth = title.getPaint().measureText(dragHint == null ? "Mi Step" : dragHint) * ratio;
             android.graphics.Paint.FontMetrics metrics = title.getPaint().getFontMetrics();
-            float fit = Math.min(titleWidth / Math.max(1f, textWidth),
-                    height / Math.max(1f, metrics.descent - metrics.ascent));
+            float titlePad = Math.min(titleWidth / 4f, HyperOsStyle.dp(getContext(), 4f));
+            float widthFit = (titleWidth - 2f * titlePad) / Math.max(1f, textWidth);
+            if (dragHint != null) widthFit = Math.max(.78f, widthFit);
+            float fit = Math.min(widthFit,
+                    height / Math.max(1f, (metrics.descent - metrics.ascent) * ratio));
             title.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,
                     preferred * Math.min(1f, fit));
             title.measure(View.MeasureSpec.makeMeasureSpec(titleWidth, View.MeasureSpec.EXACTLY), heightSpec);
             for (MiStepIconButton button : buttons) if (button.getVisibility() != View.GONE)
                 button.measure(View.MeasureSpec.makeMeasureSpec(buttonWidth, View.MeasureSpec.EXACTLY), heightSpec);
             if (compact) tools.measure(View.MeasureSpec.makeMeasureSpec(buttonWidth, View.MeasureSpec.EXACTLY), heightSpec);
+            updateWell(width, height);
             setMeasuredDimension(width, height);
         }
 
@@ -418,25 +577,27 @@ final class MiStepTopBar extends FrameLayout {
             MiStepIconButton[] left = compact
                     ? layoutMainOnRight
                     ? new MiStepIconButton[]{exit, settings, clipboard, shot}
-                    : new MiStepIconButton[]{tools, previous, next, torch, record}
+                    : new MiStepIconButton[]{tools, moveLeft, moveRight, torch, record}
                     : layoutMainOnRight
                     ? new MiStepIconButton[]{exit, settings, clipboard, shot}
-                    : new MiStepIconButton[]{previous, next, torch, record};
+                    : new MiStepIconButton[]{moveLeft, moveRight, torch, record};
             MiStepIconButton[] right = compact
                     ? layoutMainOnRight
-                    ? new MiStepIconButton[]{record, torch, previous, next, tools}
+                    ? new MiStepIconButton[]{record, torch, moveLeft, moveRight, tools}
                     : new MiStepIconButton[]{shot, clipboard, settings, exit}
                     : layoutMainOnRight
-                    ? new MiStepIconButton[]{record, torch, previous, next}
+                    ? new MiStepIconButton[]{record, torch, moveLeft, moveRight}
                     : new MiStepIconButton[]{shot, clipboard, settings, exit};
             int x = edge;
             for (MiStepIconButton button : left) if (button.getVisibility() != View.GONE) {
+                button.setCapsuleEdge(x == edge ? 1 : 0);
                 button.layout(x, 0, x + buttonWidth, height); x += buttonWidth;
             }
             int visibleRight = 0;
             for (MiStepIconButton button : right) if (button.getVisibility() != View.GONE) visibleRight++;
             x = width - edge - visibleRight * buttonWidth;
             for (MiStepIconButton button : right) if (button.getVisibility() != View.GONE) {
+                button.setCapsuleEdge(x + buttonWidth == width - edge ? -1 : 0);
                 button.layout(x, 0, x + buttonWidth, height); x += buttonWidth;
             }
             // Buttons move only at zero opacity. The fixed title never fades or gets crossed.

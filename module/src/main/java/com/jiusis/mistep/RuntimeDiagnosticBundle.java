@@ -59,6 +59,18 @@ final class RuntimeDiagnosticBundle {
         for (Part part : parts) if (!part.name.equals("00-user-report.txt")) updated.add(part);
         return new RuntimeDiagnosticBundle(created, updated, attachments);
     }
+    /**
+     * Root 是否可用：02-root.txt 为 OK 且首行为 0。
+     * 未授权时其余采集项全是 SKIPPED，不应再弹保存框。
+     */
+    boolean rootAvailable() {
+        for (Part part : parts)
+            if ("02-root.txt".equals(part.name))
+                return "OK".equals(part.status)
+                        && part.text.split("\n", 2)[0].trim().equals("0");
+        return false;
+    }
+
     /** Correlates existing evidence only. File mtime alone never confirms an ARM. */
     static Part confirmTrace(Part trace, Part request, Part process) {
         if (!"OK".equals(trace.status)) return trace;
@@ -106,46 +118,67 @@ final class RuntimeDiagnosticBundle {
         return match.group(1);
     }
     static Part analyze(List<Part> parts) {
-        String process = "", records = "", settings = "";
+        String process = "", settings = "";
         java.util.Map<String,String> loaded = new java.util.HashMap<>();
         for (Part part : parts) {
-            if (part.name.equals("04-processes.txt")) process = part.text;
-            if (part.name.startsWith("06-module-") || part.name.startsWith("07-module-")) records += part.text + "\n";
+            if (part.name.equals("04-processes.txt") && "OK".equals(part.status)) process = part.text;
             if (part.name.equals("05-settings.txt")) settings = part.text;
             if ("OK".equals(part.status) && (part.name.equals("24-loaded-server.txt")||part.name.equals("25-loaded-systemui.txt")))
                 loaded.put(part.name,part.text);
         }
         StringBuilder report = new StringBuilder("自动核验只解释已有证据，不代表功能验收或完整故障诊断。\n");
-        java.util.regex.Matcher v = java.util.regex.Pattern.compile("versionName=([^\\s]+)").matcher(process);
-        String version = v.find() ? v.group(1) : null;
-        boolean complete = version != null;
-        report.append("安装版本：").append(version == null ? "UNKNOWN" : version).append('\n');
-        for (String[] key : new String[][]{{"serverPID", "system_server"}, {"systemUiPID", "com.android.systemui"}}) {
-            java.util.regex.Matcher p = java.util.regex.Pattern.compile("(?m)^" + key[0] + "=([0-9]+)").matcher(process);
-            String pid = p.find() ? p.group(1) : null;
-            boolean found = false;
-            if (pid != null && version != null) for (String line : records.split("\n")) {
-                if (line.contains("attached to " + key[1]) && line.contains("build=" + version + " ")
-                        && java.util.regex.Pattern.compile(":[ ]*" + pid + ":[ ]*[0-9]+[ ]+[VDIWEF]/").matcher(line).find()) found = true;
-            }
-            String independent = loaded.get(key[0].equals("serverPID")?"24-loaded-server.txt":"25-loaded-systemui.txt");
-            if(pid!=null && version!=null && independent!=null) try {
-                found |= pid.equals(value(independent,"pid",true))
-                        && value(process,"bootId",true).equals(value(independent,"bootId",true))
-                        && independent.contains("attached to "+key[1])
-                        && independent.contains("build="+version+" ");
-            } catch(RuntimeException invalid) { /* Stale/incomplete identity never confirms loading. */ }
-            complete &= found;
-            report.append(key[1]).append(" PID=").append(pid).append(found ? " 同版加载marker已找到\n"
-                    : " UNKNOWN：未找到同版当前PID marker；可能未加载、日志缺失或被截断，不能仅凭缺失断定原因。\n");
+        String version = optionalValue(process, "versionName");
+        String code = optionalValue(process, "versionCode");
+        String boot = optionalValue(process, "bootId");
+        boolean complete = !version.isEmpty() && code.matches("[0-9]+");
+        report.append("安装版本：").append(complete ? version + " / " + code : "UNKNOWN").append('\n');
+        String currentServer = "";
+        for (String[] key : new String[][]{{"serverPID", "system_server", "24-loaded-server.txt"},
+                {"systemUiPID", "com.android.systemui", "25-loaded-systemui.txt"}}) {
+            String pid = optionalValue(process, key[0]);
+            String record = loaded.getOrDefault(key[2], "");
+            boolean current = boot.matches("[a-fA-F0-9-]{36}") && pid.matches("[0-9]+")
+                    && boot.equals(optionalValue(record, "bootId"))
+                    && pid.equals(optionalValue(record, "pid"));
+            String build = current ? loadedBuild(record, key[1]) : "";
+            boolean same = !build.isEmpty() && build.equals(version + "-" + code);
+            if (same && "system_server".equals(key[1])) currentServer = record;
+            complete &= same;
+            report.append(key[1]).append(" PID=").append(pid.isEmpty() ? "UNKNOWN" : pid);
+            if (same) report.append(" 同版加载 ").append(build).append('\n');
+            else if (!build.isEmpty()) report.append(" 加载版本不匹配：").append(build).append('\n');
+            else report.append(" UNKNOWN：没有匹配本次启动和当前PID的加载版本证据。\n");
         }
+        String ready = optionalValue(currentServer, "rawReady");
+        String profile = optionalValue(currentServer, "rawProfile");
+        report.append("原生输入（原始坐标反算）：").append(switch (ready) {
+            case "true" -> "已就绪";
+            case "false" -> "未就绪";
+            default -> "UNKNOWN：当前同版 system_server 未提供状态";
+        }).append('\n');
+        if (!profile.isEmpty()) report.append("原生输入定位模式：").append(profile).append('\n');
         if (settings.contains("name=\"entry_gesture\" value=\"1\"") && !settings.contains("hide_gesture_line=1\n")) {
             report.append("底部模式已选择，但小白条未确认关闭；运行时会回退原状态栏入口。\n"); complete = false;
         }
-        report.append("若日志无异常且功能仍失败，录制问题后导出并附具体时间，不能据此判定没有bug。\n");
+        report.append("若日志无异常且功能仍失败，一键抓取日志包并附具体发生时间，不能据此判定没有bug。\n");
         for (Part part : parts) if (part.name.startsWith("15-input-") || part.name.startsWith("16-input-"))
             report.append(part.name).append(" [").append(part.status).append("] ").append(part.scope).append('\n');
         return new Part("17-loading-checks.txt", complete ? "OK" : "INCOMPLETE", "APK/当前PID/实际加载版交叉核验", report.toString(), 0, 0);
+    }
+
+    private static String optionalValue(String text, String key) {
+        java.util.regex.Matcher match = java.util.regex.Pattern.compile("(?m)^[ \\t]*"
+                + java.util.regex.Pattern.quote(key) + "=([^\\s]+)").matcher(text);
+        return match.find() ? match.group(1) : "";
+    }
+
+    private static String loadedBuild(String record, String role) {
+        java.util.regex.Matcher match = java.util.regex.Pattern.compile("(?m)^=== attached to "
+                + java.util.regex.Pattern.quote(role) + "(?: \\(android\\))? build=(\\S+) "
+                + "(?:[^\\r\\n]* )?(\\S+) ===\\s*$").matcher(record);
+        if (!match.find()) return "";
+        String marker = match.group(2);
+        return marker.matches(java.util.regex.Pattern.quote(match.group(1)) + "-[0-9]+") ? marker : "";
     }
     String preview() {
         StringBuilder out = new StringBuilder("MiStep 诊断包\n采集时间：" + created + "\n" + status() + "\n\n");
@@ -167,11 +200,10 @@ final class RuntimeDiagnosticBundle {
                     + "先看 manifest.properties 的每项状态，再核对版本/当前进程和时间线。\n"
                     + "EMPTY/MISSING/ERROR/TIMEOUT/SKIPPED/TRUNCATED 都不是正常运行的证明。\n"
                     + "日志有时间和大小上限；未记录或已覆盖的历史无法事后还原。\n"
-                    + "input-traces 为用户主动录制的短时数值追踪；OK仅表示ARM的boot/PID/墙钟/elapsed匹配请求时间窗，不代表触摸或动画成功。\n"
-                    + "HISTORICAL/STALE_OR_UNCONFIRMED不能当本次复现证据；旧6秒input追踪无共享token，新的系统录制用requestId关联自有文件。\n"
-                    + "系统录制跨熄屏，最长60秒。pftrace原始记录可用Winscope/Perfetto分析；先看22-native-trace-checks。\n"
-                    + "缺少数据源、只有一个快照、时间未覆盖故障或环形覆盖都不能当完整过程；原始TraceStats保留。\n"
-                    + "不主动采集截图、录像、剪贴板、通知正文或原始输入，不自动上传；原生系统日志可能包含应用名称或其他敏感信息，请检查后分享。\n");
+                    + "input-traces 为历史版本主动录制的短时数值追踪；OK仅表示ARM的boot/PID/墙钟/elapsed匹配请求时间窗，不代表触摸或动画成功。\n"
+                    + "HISTORICAL/STALE_OR_UNCONFIRMED不能当本次复现证据。默认诊断包不附带遗留的全量系统录制。\n"
+                    + "缺少数据源、只有一个快照、时间未覆盖故障或环形覆盖都不能当完整过程。\n"
+                    + "日志限于模块标签、相关系统组件及窗口快照。日志正文或窗口名称仍可能包含敏感信息，请检查后分享。不会自动上传。\n");
             for (int i = 0; i < parts.size(); i++) {
                 Part part = parts.get(i); byte[] bytes = part.text.getBytes(StandardCharsets.UTF_8);
                 String prefix = "part." + i + ".";
@@ -179,7 +211,7 @@ final class RuntimeDiagnosticBundle {
                 index.setProperty(prefix + "scope", part.scope); index.setProperty(prefix + "exit", Integer.toString(part.exit));
                 index.setProperty(prefix + "durationMs", Long.toString(part.duration));
                 index.setProperty(prefix + "bytes", Integer.toString(bytes.length));
-                index.setProperty(prefix + "sha256", java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)));
+                index.setProperty(prefix + "sha256", hex(MessageDigest.getInstance("SHA-256").digest(bytes)));
                 put(zip, part.name, part.text);
             }
             for (int j=0;j<attachments.size();j++) {
@@ -192,12 +224,25 @@ final class RuntimeDiagnosticBundle {
                 zip.putNextEntry(new ZipEntry(a.name));
                 try(FileInputStream input=new FileInputStream(a.file)) { byte[] b=new byte[32768];int n;while((n=input.read(b))!=-1){count+=n;if(count>80L*1024*1024)throw new java.io.IOException("Trace grew");digest.update(b,0,n);zip.write(b,0,n);} }
                 zip.closeEntry();index.setProperty(prefix+"bytes",Long.toString(count));
-                index.setProperty(prefix+"sha256",java.util.HexFormat.of().formatHex(digest.digest()));
+                index.setProperty(prefix+"sha256",hex(digest.digest()));
             }
             StringWriter writer = new StringWriter(); index.store(writer, "MiStep diagnostic collection index (UTF-8)");
             put(zip, "manifest.properties", writer.toString());
         }
     }
+
+    private static String hex(byte[] bytes) {
+        // Android 13 没有 HexFormat，仍按原清单格式输出小写、补零的摘要。
+        String digits = "0123456789abcdef";
+        char[] encoded = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int value = bytes[i] & 0xff;
+            encoded[i * 2] = digits.charAt(value >>> 4);
+            encoded[i * 2 + 1] = digits.charAt(value & 0xf);
+        }
+        return new String(encoded);
+    }
+
     private static void put(ZipOutputStream zip, String name, String text) throws Exception {
         zip.putNextEntry(new ZipEntry(name)); zip.write(text.getBytes(StandardCharsets.UTF_8)); zip.closeEntry();
     }

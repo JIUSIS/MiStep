@@ -28,6 +28,12 @@ public final class MiStepLayout {
 
     public static final int CELL_COUNT = 3;
     public static final int MAX_CELL_COUNT = 4;
+    /**
+     * 平板横排四格要求的最小宽高比。
+     * 大折叠近正方形内屏（如 2160×1916，约 1.13）宽只略大于高，若按横排四格处理，
+     * 侧边竖窗会被压得很窄、主区过小，因此低于该阈值时仍按竖屏三段布局。
+     */
+    public static final float TABLET_LANDSCAPE_MIN_RATIO = 1.25f;
     public final boolean tabletLandscape;
     public final int cellCount;
     public final int toolHeight;
@@ -85,7 +91,8 @@ public final class MiStepLayout {
     private MiStepLayout(int width, int height, boolean mainOnRight, float density, boolean tablet) {
         this.width = width;
         this.height = height;
-        tabletLandscape = tablet && width > height && width <= 2L * height;
+        tabletLandscape = tablet && width > height && width <= 2L * height
+                && width >= TABLET_LANDSCAPE_MIN_RATIO * height;
         cellCount = tabletLandscape ? MAX_CELL_COUNT : CELL_COUNT;
         this.mainOnRight = mainOnRight;
         toolHeight = tabletLandscape ? Math.round(36f * density) : 0;
@@ -224,6 +231,18 @@ public final class MiStepLayout {
 
     public int[] interactiveBounds() {
         return new int[]{cellX, topStrip, cellX + cellWidth, height};
+    }
+
+    /**
+     * 拖拽分享栏可用矩形 [左, 上, 右, 下]。
+     * 平板横排四格时顶栏下方整条带已被四格占据，分享栏改放顶部工具条带，
+     * 与 cellBounds(0..cellCount-1) 完全不相交，也不遮挡主区画面；
+     * 手机/竖屏沿用原位置（顶栏下缘的一条带）。
+     */
+    public int[] shareRailBounds(int railHeight) {
+        int band = Math.max(0, Math.min(railHeight, tabletLandscape ? toolHeight : topStrip));
+        int top = tabletLandscape ? 0 : topStrip - band;
+        return new int[]{0, top, width, top + band};
     }
 
     public int[] mainGapBounds() {

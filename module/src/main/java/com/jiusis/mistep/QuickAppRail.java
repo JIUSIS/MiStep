@@ -3,8 +3,14 @@ package com.jiusis.mistep;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
+import android.graphics.Insets;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
 import android.graphics.RectF;
+import android.graphics.Shader;
 import android.view.MotionEvent;
 import android.view.VelocityTracker;
 import android.view.View;
@@ -14,7 +20,10 @@ import android.widget.OverScroller;
 import java.util.Collections;
 import java.util.List;
 
-/* JADX INFO: loaded from: classes.dex */
+/**
+ * macOS 分区快捷应用栏：左侧固定区（对接 QuickAppPins）、1dp 分隔线、
+ * 右侧可横滑的常驻/最近应用与右缘柔和渐隐。底座玻璃由宿主 Dock 统一绘制。
+ */
 final class QuickAppRail extends View {
     private int activeIndex;
     private List<QuickApp> apps;
@@ -46,29 +55,28 @@ final class QuickAppRail extends View {
     private int stackGeneration;
     private float stackProgress = 1f;
     private ValueAnimator stackAnimator;
+    private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint fade = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     interface Listener {
         void onLaunch(QuickApp quickApp);
         void onCustomize();
+        /** 运行中应用在图标下方带一颗小圆点。 */
+        default boolean isRunning(QuickApp quickApp) { return false; }
     }
 
     QuickAppRail(Context context, List<QuickApp> list, Listener listener) {
         super(context);
         this.clip = new Path();
         this.bounds = new RectF();
-        this.longPress = new Runnable() { // from class: com.jiusis.mistep.QuickAppRail.2
-            @Override // java.lang.Runnable
-            public final void run() {
-                QuickAppRail.this.openAppPicker();
-            }
-        };
+        this.longPress = this::openAppPicker;
         this.activeIndex = -1;
-        this.apps = list == null ? Collections.emptyList() : Collections.unmodifiableList(new java.util.ArrayList<>(list));
+        this.apps = unique(list);
         this.listener = listener;
         float f = context.getResources().getDisplayMetrics().density;
-        this.tileWidth = 48.0f * f;
-        this.padding = 10.0f * f;
-        this.iconSize = 31.0f * f;
+        this.tileWidth = DockGeometry.TILE_DP * f;
+        this.padding = DockGeometry.PADDING_DP * f;
+        this.iconSize = DockGeometry.ICON_DP * f;
         ViewConfiguration config = ViewConfiguration.get(context);
         this.touchSlop = config.getScaledTouchSlop();
         this.minimumVelocity = config.getScaledMinimumFlingVelocity();
@@ -80,7 +88,7 @@ final class QuickAppRail extends View {
         setElevation(0f);
         setClickable(true);
         setFocusable(true);
-        setContentDescription("快捷应用栏，点击打开，长按图标自定义应用");
+        setContentDescription("快捷应用栏，点击打开，左右滑动查看最近应用，长按图标自定义应用");
         setOnLongClickListener(view -> {
             if (this.listener == null) return false;
             this.listener.onCustomize();
@@ -107,10 +115,14 @@ final class QuickAppRail extends View {
         selectedIndex = target;
         activeIndex = -1;
         scroller.forceFinished(true);
-        float left = tileCenter(target) - tileWidth * .5f;
-        if (left < scrollOffset) setOffset(left);
-        else if (left + tileWidth > scrollOffset + getWidth())
-            setOffset(left + tileWidth - getWidth());
+        reveal(target);
+        if (!DockGeometry.sameZone(stackFromIndex, stackToIndex, fixedCount())) {
+            stackProgress = 1f;
+            stackFromIndex = stackToIndex = -1;
+            listener.onLaunch(apps.get(target));
+            invalidate();
+            return;
+        }
         stackProgress = 0f;
         stackAnimator = ValueAnimator.ofFloat(0f, 1f);
         stackAnimator.setDuration(230L);
@@ -131,13 +143,20 @@ final class QuickAppRail extends View {
         stackAnimator.start();
     }
 
+    /** 把某一格滚进可见区（固定区永远可见，不需要滚）。 */
+    private void reveal(int index) {
+        if (index < fixedCount()) return;
+        float left = rightStart() + (index - fixedCount()) * tileWidth;
+        if (left - scrollOffset < rightStart()) setOffset(left - rightStart());
+        else if (left + tileWidth - scrollOffset > getWidth()) setOffset(left + tileWidth - getWidth());
+    }
+
     void setApps(List<QuickApp> next) {
         ++stackGeneration;
         if (stackAnimator != null) stackAnimator.cancel();
         removeCallbacks(longPress);
         resetTouch();
-        apps = next == null ? Collections.emptyList()
-                : Collections.unmodifiableList(new java.util.ArrayList<>(next));
+        apps = unique(next);
         selectedIndex = stackFromIndex = stackToIndex = -1;
         stackProgress = 1f;
         scroller.forceFinished(true);
@@ -145,42 +164,107 @@ final class QuickAppRail extends View {
         invalidate();
     }
 
-    @Override // android.view.View
-    protected void onDraw(Canvas canvas) {
-        super.onDraw(canvas);
-        float f = getResources().getDisplayMetrics().density * 26.0f;
-        this.bounds.set(0.0f, 0.0f, getWidth(), getHeight());
-        this.clip.reset();
-        this.clip.addRoundRect(this.bounds, f, f, Path.Direction.CW);
-        int iSave = canvas.save();
-        canvas.clipPath(this.clip);
-        canvas.translate(-this.scrollOffset, 0.0f);
-        float iconY = getHeight() * 0.5f;
-        boolean stacking = stackProgress < 1f && stackFromIndex >= 0 && stackToIndex >= 0;
-        int first = Math.max(0, (int) Math.floor((scrollOffset - padding) / tileWidth) - 1);
-        int end = Math.min(apps.size(),
-                (int) Math.ceil((scrollOffset + getWidth() - padding) / tileWidth) + 1);
-        for (int i = first; i < end; i++) {
-            if (!stacking || (i != stackFromIndex && i != stackToIndex)) {
-                float scale = i == this.activeIndex && this.down && !this.editing
-                        ? 1.18f : 1.0f;
-                drawIcon(canvas, i, tileCenter(i), iconY, scale, 255);
-            }
-        }
-        if (stacking) {
-            float progress = stackProgress;
-            float travel = tileWidth * stackDirection;
-            drawIcon(canvas, stackFromIndex,
-                    tileCenter(stackFromIndex) + travel * progress,
-                    iconY, 1f - 0.24f * progress,
-                    Math.round(255f * (1f - progress)));
-            drawIcon(canvas, stackToIndex,
-                    tileCenter(stackToIndex) - travel * (1f - progress),
-                    iconY, 0.76f + 0.24f * progress,
-                    Math.round(255f * progress));
-        }
-        canvas.restoreToCount(iSave);
+    private int fixedCount() { return DockGeometry.fixedCount(apps.size()); }
+
+    /** 竖线左右各留 4dp：固定区右缘 + 4dp 是线，线后再 4dp 起画可滑区。 */
+    private float dividerX() { return padding + fixedCount() * tileWidth + dp(4f); }
+
+    private float rightStart() { return dividerX() + dp(DockGeometry.DIVIDER_GAP_DP); }
+
+    private float rightContentWidth() { return Math.max(0, apps.size() - fixedCount()) * tileWidth; }
+
+    private float rightViewport() { return Math.max(0f, getWidth() - rightStart()); }
+
+    private float maxScroll() { return Math.max(0f, rightContentWidth() - rightViewport()); }
+
+    /** 某一格在内容坐标里的中心 x（固定区不受滚动影响）。 */
+    private float centerX(int index) {
+        int fixed = fixedCount();
+        return index < fixed ? padding + tileWidth * (index + .5f)
+                : rightStart() + tileWidth * (index - fixed + .5f);
     }
+
+    @Override protected void onDraw(Canvas canvas) {
+        super.onDraw(canvas);
+        bounds.set(0, 0, getWidth(), getHeight());
+        clip.reset();
+        clip.addRoundRect(bounds, HyperOsStyle.dp(getContext(), DockGeometry.RADIUS_DP),
+                HyperOsStyle.dp(getContext(), DockGeometry.RADIUS_DP), Path.Direction.CW);
+        int save = canvas.save();
+        canvas.clipPath(clip);
+        float iconY = getHeight() * .5f;
+        int fixed = fixedCount();
+        boolean stacking = stackProgress < 1f && stackFromIndex >= 0 && stackToIndex >= 0
+                && DockGeometry.sameZone(stackFromIndex, stackToIndex, fixed);
+        for (int i = 0; i < fixed; i++) {
+            if (stacking && (i == stackFromIndex || i == stackToIndex)) continue;
+            drawIcon(canvas, i, centerX(i), iconY, 1f, 255, 0f);
+        }
+        if (stacking && stackFromIndex < fixed) {
+            int fixedClip = canvas.save();
+            canvas.clipRect(0f, 0f, padding + fixed * tileWidth, getHeight());
+            drawStack(canvas, iconY, 0f);
+            canvas.restoreToCount(fixedClip);
+        }
+        if (DockGeometry.hasDivider(apps.size())) {
+            ink.setShader(null);
+            int tint = ControlCenterPalette.surfaceInk(getContext());
+            ink.setColor((tint & 0x00ffffff) | 0x44000000);
+            float x = dividerX();
+            float half = Math.min(getHeight(), dp(DockGeometry.DIVIDER_HEIGHT_DP)) / 2f;
+            canvas.drawRect(x, getHeight() / 2f - half, x + dp(1f), getHeight() / 2f + half, ink);
+        }
+        // 右侧可滑区单独成层：先画图标，再在同一个 layer 里擦出右缘渐隐。
+        int layer = canvas.saveLayer(0f, 0f, getWidth(), getHeight(), null);
+        canvas.save();
+        canvas.clipRect(rightStart(), 0f, getWidth(), getHeight());
+        for (int i = fixed; i < apps.size(); i++) {
+            if (stacking && (i == stackFromIndex || i == stackToIndex)) continue;
+            drawIcon(canvas, i, centerX(i), iconY, 1f, 255, scrollOffset);
+        }
+        if (stacking && stackFromIndex >= fixed) drawStack(canvas, iconY, scrollOffset);
+        canvas.restore();
+        drawRightFade(canvas);
+        canvas.restoreToCount(layer);
+        canvas.restoreToCount(save);
+    }
+
+    /** 「上一个/下一个」切换时的叠加滑动：只在同一区段内做位移动画。 */
+    private void drawStack(Canvas canvas, float iconY, float offset) {
+        float progress = stackProgress;
+        float travel = tileWidth * stackDirection;
+        drawIcon(canvas, stackFromIndex, centerX(stackFromIndex) + travel * progress, iconY,
+                1f - .24f * progress, Math.round(255f * (1f - progress)), offset);
+        drawIcon(canvas, stackToIndex, centerX(stackToIndex) - travel * (1f - progress), iconY,
+                .76f + .24f * progress, Math.round(255f * progress), offset);
+    }
+
+    /** 右缘柔和渐隐：在已画好图标的同一个 layer 里擦除最右 14dp。 */
+    private void drawRightFade(Canvas canvas) {
+        if (maxScroll() <= 0f || getWidth() <= 0) return;
+        float width = Math.min(getWidth() * .24f, dp(DockGeometry.FADE_DP));
+        fade.setShader(new LinearGradient(getWidth() - width, 0f, getWidth(), 0f,
+                new int[]{0x00000000, 0xff000000}, null, Shader.TileMode.CLAMP));
+        fade.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_OUT));
+        canvas.drawRect(getWidth() - width, 0f, getWidth(), getHeight(), fade);
+        fade.setXfermode(null);
+        fade.setShader(null);
+    }
+
+    /** 同一个应用只占一个槽位：Pins 排序或历史数据都可能带重复项。 */
+    private static List<QuickApp> unique(List<QuickApp> source) {
+        if (source == null) return Collections.emptyList();
+        java.util.ArrayList<QuickApp> out = new java.util.ArrayList<>(source.size());
+        java.util.HashSet<String> seen = new java.util.HashSet<>();
+        for (QuickApp app : source) {
+            if (app == null || app.component == null) continue;
+            if (!seen.add(app.component.flattenToString())) continue;
+            out.add(app);
+        }
+        return Collections.unmodifiableList(out);
+    }
+
+    private float dp(float value) { return HyperOsStyle.dp(getContext(), value); }
 
     @Override public boolean onTouchEvent(MotionEvent event) {
         switch (event.getActionMasked()) {
@@ -247,7 +331,8 @@ final class QuickAppRail extends View {
         }
         if (!scrolling && !vertical && Math.max(Math.abs(dx), Math.abs(dy)) > touchSlop) {
             moved = true;
-            if (maxScroll() > 0f && Math.abs(dx) > Math.abs(dy)) {
+            boolean inRight = downX >= rightStart();
+            if (inRight && maxScroll() > 0f && Math.abs(dx) > Math.abs(dy)) {
                 scrolling = true;
                 lastX = downX + Math.copySign(touchSlop, dx);
                 if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
@@ -281,7 +366,6 @@ final class QuickAppRail extends View {
         setOffset(scrollOffset);
     }
 
-    /* JADX INFO: Access modifiers changed from: private */
     private void openAppPicker() {
         if (!this.down || this.scrolling || this.editing || this.activeIndex < 0) return;
         this.editing = true;
@@ -297,19 +381,34 @@ final class QuickAppRail extends View {
         }
     }
 
-    private void drawIcon(Canvas canvas, int index, float centerX, float centerY,
-            float scale, int alpha) {
+    private void drawIcon(Canvas canvas, int index, float centerX, float centerY, float scale,
+            int alpha, float offset) {
         QuickApp app = apps.get(index);
         if (app == null || app.icon == null || alpha <= 0) return;
+        float center = centerX - offset;
+        if (center < -tileWidth || center > getWidth() + tileWidth) return;
         int save = canvas.save();
-        canvas.translate(centerX, centerY);
+        canvas.translate(center, centerY);
         canvas.scale(scale, scale);
-        int half = Math.round(Math.min(iconSize, getHeight() / 1.18f) * 0.5f);
+        int half = Math.round(Math.min(iconSize, getHeight() / 1.5f) * 0.5f);
         app.icon.setBounds(-half, -half, half, half);
+        Insets optical = app.icon.getOpticalInsets();
+        if (optical.left + optical.right < 2 * half && optical.top + optical.bottom < 2 * half) {
+            canvas.translate(CapsuleContent.center(0f, -half + optical.left, half - optical.right),
+                    CapsuleContent.center(0f, -half + optical.top, half - optical.bottom));
+        }
         app.icon.setAlpha(alpha);
         app.icon.draw(canvas);
         app.icon.setAlpha(255);
         canvas.restoreToCount(save);
+        if (listener == null || alpha < 200 || !listener.isRunning(app)) return;
+        // 运行中圆点：3.5dp，贴在图标下方。
+        ink.setShader(null);
+        ink.setColor(ControlCenterPalette.surfaceInk(getContext()));
+        ink.setAlpha(0xdd);
+        canvas.drawCircle(center, centerY + Math.min(iconSize, getHeight() / 1.5f) * .5f
+                + HyperOsStyle.dp(getContext(), 2.4f),
+                HyperOsStyle.dp(getContext(), DockGeometry.DOT_RADIUS_DP), ink);
     }
 
     private void resetTouch() {
@@ -324,12 +423,9 @@ final class QuickAppRail extends View {
         invalidate();
     }
 
-    private int indexAt(float f) {
-        if (this.apps.isEmpty() || f < 0 || f >= getWidth()) {
-            return -1;
-        }
-        int index = (int) Math.floor(((f + this.scrollOffset) - this.padding) / this.tileWidth);
-        return index >= 0 && index < this.apps.size() ? index : -1;
+    private int indexAt(float x) {
+        return DockGeometry.indexAt(x, getWidth(), padding, tileWidth, rightStart(), scrollOffset,
+                apps.size());
     }
 
     @Override protected void onDetachedFromWindow() {
@@ -339,18 +435,6 @@ final class QuickAppRail extends View {
         resetTouch();
         scroller.forceFinished(true);
         super.onDetachedFromWindow();
-    }
-
-    private float tileCenter(int i) {
-        return this.padding + (this.tileWidth * (i + 0.5f));
-    }
-
-    private float contentWidth() {
-        return (this.padding * 2.0f) + (this.tileWidth * this.apps.size());
-    }
-
-    private float maxScroll() {
-        return Math.max(0.0f, contentWidth() - getWidth());
     }
 
     private static float clamp(float f, float f2, float f3) {

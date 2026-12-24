@@ -40,7 +40,10 @@ public class SideDismissRegression {
  Rect liveSideStrip(MiStepLayout g){return new Rect();}Object liveHostRootSurface(){return new Object();}
  void drawLiveEmptyHints(Object c,MiStepLayout a,MiStepLayout b,int mask){}void updateCellSurfaceVisibility(Slot s){}
  Runnable success;Consumer<String> failure;
- static class Slot {
+  void cancelAllSideLaunchPops(){}
+ void cancelSideLaunchPop(Slot slot,boolean restoreSurface){}
+ void beginSideLaunchPopBackdrop(Slot slot){}
+static class Slot {boolean launchPopPending;boolean launchPopDeferCompact;long launchPopGeneration;Object launchPopAnimator;float launchPopFactor=1f;float launchPopAlpha=1f;Object launchPopBackdrop;Object launchPopLease;
   int index=1,taskId=42;long taskEpoch=2,touchTaskEpoch,touchSceneEpoch;
   boolean occupied=true,promoting,launching,closing,frozen,parked,injecting,carrier;
   Object taskToken=new Object(),controller=new Object(),view=new Object(),hint=new Object();int[] rect={814,600,1080,1200};MotionEvent bufferedDown;

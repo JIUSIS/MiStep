@@ -1,4 +1,4 @@
-"""Replay the actual Launcher query hook and protected bridge, not OEM gestures."""
+"""Replay Launcher queries and activity-close callbacks with the production task lease."""
 import ast
 import os
 from pathlib import Path
@@ -16,6 +16,11 @@ del files['com/jiusis/mistep/DesktopRouteRegression.java']
 files['android/os/Bundle.java'] = files['android/os/Bundle.java'].replace(
     'Map<String,Object>m=', 'public Bundle getBundle(String k){return (Bundle)m.get(k);}'
     'public float getFloat(String k,float d){return m.containsKey(k)?(Float)m.get(k):d;} Map<String,Object>m=')
+files['android/os/Build.java'] = '''package android.os;
+public class Build {
+ public static class VERSION { public static int SDK_INT; }
+}
+'''
 files['com/jiusis/mistep/NativeRawInputBridge.java'] = 'package com.jiusis.mistep;class NativeRawInputBridge {static void updateTop(int u,float s){}static void updateTop(int u,float s,float l,float t){}}'
 files['com/jiusis/mistep/MiStepTopRawInput.java'] = 'package com.jiusis.mistep;import android.os.Bundle;class MiStepTopRawInput {static int uid(Bundle b,ClassLoader l){return -1;}}'
 files['android/content/pm/PackageManager.java'] = '''package android.content.pm;
@@ -26,6 +31,11 @@ files['de/robv/android/xposed/XC_MethodHook.java'] = '''package de.robv.android.
 public class XC_MethodHook {
  protected void beforeHookedMethod(MethodHookParam p){}protected void afterHookedMethod(MethodHookParam p){}
  public void before(MethodHookParam p){beforeHookedMethod(p);}public void after(MethodHookParam p){afterHookedMethod(p);}
+ public static class Unhook {
+  private final String name;
+  Unhook(String name){this.name=name;}
+  public void unhook(){XposedBridge.hooks.remove(name);}
+ }
  public static class MethodHookParam {public Object[] args;public Object thisObject,result;public boolean skip;
   java.util.Map<String,Object> extras=new java.util.HashMap<>();
   public void setObjectExtra(String k,Object v){extras.put(k,v);}public Object getObjectExtra(String k){return extras.get(k);}
@@ -34,12 +44,31 @@ public class XC_MethodHook {
 '''
 files['de/robv/android/xposed/XposedBridge.java'] = '''package de.robv.android.xposed;
 public class XposedBridge {public static java.util.Map<String,XC_MethodHook> hooks=new java.util.HashMap<>();
- public static void hookMethod(java.lang.reflect.Method m,XC_MethodHook h){hooks.put(m.getName(),h);}}
+ public static void hookMethod(java.lang.reflect.Method m,XC_MethodHook h){hooks.put(m.getName(),h);}
+ public static void log(String message){}
+}
 '''
 files['de/robv/android/xposed/XposedHelpers.java'] = files['de/robv/android/xposed/XposedHelpers.java'].replace(
     'public class XposedHelpers {', '''public class XposedHelpers {
- public static void findAndHookMethod(Class<?> c,String n,Class<?> arg,XC_MethodHook h){XposedBridge.hooks.put(n,h);}
+ public static XC_MethodHook.Unhook findAndHookMethod(Class<?> c,String name,Object...args){
+  XposedBridge.hooks.put(name,(XC_MethodHook)args[args.length-1]);
+  return new XC_MethodHook.Unhook(name);
+ }
 ''')
+files['com/android/server/wm/ActivityRecord.java'] = '''package com.android.server.wm;
+import android.content.Intent;
+public class ActivityRecord {
+ public final Intent intent;
+ private final Task task;
+ public ActivityRecord(Intent intent, Task task){this.intent=intent;this.task=task;}
+ public Task getTask(){return task;}
+}
+'''
+files['com/android/server/wm/RootWindowContainer.java'] = '''package com.android.server.wm;
+public class RootWindowContainer {
+ private static void lambda$closeSystemDialogActivities$0(String reason, ActivityRecord record){}
+}
+'''
 files['com/android/server/wm/Task.java'] = '''package com.android.server.wm;
 import android.os.*;import com.jiusis.mistep.RunningTasksTest;
 public class Task {
@@ -123,6 +152,51 @@ public class RunningTasksTest {
  }
  ActivityTaskManagerServiceImpl vendor(){return new ActivityTaskManagerServiceImpl(this,List.of(top,side,main));}
  void focus(Task task){display.mCurrentFocus=new Focus(task,display);display.mFocusedApp=new Focus(task,display);}
+ static final String CLOSE_CALLBACK="lambda$closeSystemDialogActivities$0";
+ static boolean retainsManager(String reason, Intent intent, Task task){
+  var callback=new XC_MethodHook.MethodHookParam();
+  callback.args=new Object[]{reason,new ActivityRecord(intent,task)};
+  XposedBridge.hooks.get(CLOSE_CALLBACK).before(callback);
+  return callback.skip;
+ }
+ static void verifyManagerNavigation(){
+  ClassLoader loader=RunningTasksTest.class.getClassLoader();
+  var fixture=new RunningTasksTest();
+  for(int sdk : new int[]{35,36,37}){
+   Build.VERSION.SDK_INT=sdk;
+   MiStepRecents.keepManagerDuringNavigation(loader,()->true);
+   check(!XposedBridge.hooks.containsKey(CLOSE_CALLBACK),"manager close compatibility is SDK 34 only");
+  }
+  for(int sdk : new int[]{33,34}){
+   XposedBridge.hooks.remove(CLOSE_CALLBACK);
+   Build.VERSION.SDK_INT=sdk;
+   MiStepRecents.keepManagerDuringNavigation(loader,()->true);
+   check(XposedBridge.hooks.containsKey(CLOSE_CALLBACK),"manager close compatibility must include SDK "+sdk);
+  }
+  Build.VERSION.SDK_INT=34;
+  MiStepRecents.keepManagerDuringNavigation(loader,()->HostEntry.sZoomed);
+  check(XposedBridge.hooks.containsKey(CLOSE_CALLBACK),"observed native close callback hooked");
+  var component=new ComponentName("com.android.shell","com.android.shell.BugreportWarningActivity");
+  String category="org.lsposed.manager.LAUNCH_MANAGER";
+  var manager=new Intent(Intent.ACTION_MAIN).addCategory(category).setComponent(component);
+  check(retainsManager("fs_gesture",manager,fixture.side),"retain original manager in native recents gesture");
+  check(retainsManager("homekey",manager,fixture.side),"retain original manager when Home closes recents");
+  check(!retainsManager("recentapps",manager,fixture.side),"distinct close reason follows native policy");
+  check(!retainsManager("homekey",new Intent(Intent.ACTION_MAIN).setComponent(component),fixture.side),
+        "ordinary bugreport dialog follows native policy");
+  check(!retainsManager("homekey",new Intent("other").addCategory(category).setComponent(component),fixture.side),
+        "non-MAIN action follows native policy");
+  check(!retainsManager("homekey",manager,fixture.top),"only the exact passive side task qualifies");
+  HostEntry.sZoomed=false;
+  check(!retainsManager("homekey",manager,fixture.side),"inactive workspace follows native policy");
+  HostEntry.sZoomed=true;
+  var oldToken=fixture.side.info.token.value;
+  fixture.side.info.token.value=new Binder();
+  check(!retainsManager("homekey",manager,fixture.side),"reused task ID lacks the original token");
+  fixture.side.info.token.value=oldToken;
+  fixture.owner.alive=false;
+  check(!retainsManager("homekey",manager,fixture.side),"dead workspace lease follows native policy");
+ }
  public static void main(String[] args){HostEntry.install();check(XposedBridge.hooks.size()>=2,"actual query and accept hooks installed");
   var focused=new RunningTasksTest();focused.focus(focused.top);
   focused.first(focused.top,"native gesture query must retain the exact window-and-app-focused TOP");
@@ -208,6 +282,9 @@ public class RunningTasksTest {
   h=new RunningTasksTest();var staleHost=h;h.top.onInfo=()->{staleHost.top.onInfo=null;staleHost.register(false,false);};
   h.first(h.top,"registration replaced during native read cannot filter a stale TOP");
   System.out.println("actual RunningTasks hook + production bridge checks="+checks+" passed");
+  int before=checks;
+  verifyManagerNavigation();
+  System.out.println("SDK34 manager navigation checks="+(checks-before)+" passed");
  }
 }
 '''
@@ -216,8 +293,8 @@ for name, source in files.items():
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(source, encoding='utf-8')
 jdk = Path(os.environ['MISTEP_JAVA_BIN'])
-production = ['MiStepDesktopLaunchBridge.java', 'DesktopIconLaunchPolicy.java', 'TaskLaunchIdentity.java', 'MiStepSideRoleChange.java',
-              'MiStepImePolicy.java', 'ZoomChannelState.java', 'ZoomCommand.java', 'ZoomAnimCommand.java']
+production = ['MiStepDesktopLaunchBridge.java', 'DesktopIconLaunchPolicy.java', 'HomePackages.java', 'TaskLaunchIdentity.java', 'MiStepSideRoleChange.java',
+              'MiStepImePolicy.java', 'ZoomChannelState.java', 'ZoomCommand.java', 'ZoomAnimCommand.java', 'MiStepRecents.java']
 subprocess.run([str(jdk / 'javac.exe'), '-encoding', 'UTF-8', '--release', '17', '-d', str(OUT)]
                + [str(OUT / name) for name in files] + [str(SRC / name) for name in production], check=True)
 subprocess.run([str(jdk / 'java.exe'), '-cp', str(OUT), 'com.jiusis.mistep.RunningTasksTest'], check=True)

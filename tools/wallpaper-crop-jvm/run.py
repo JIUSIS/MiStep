@@ -1,5 +1,5 @@
 import os
-"""Exercise actual wallpaper sampling during an offscreen empty-control render."""
+"""Exercise production wallpaper projection across independently clipped segments."""
 from pathlib import Path
 import subprocess
 import sys
@@ -14,34 +14,46 @@ files = {
 'android/graphics/Paint.java': 'package android.graphics; public class Paint {public int color,alpha=255;public Paint(){}public Paint(int f){}public void setColor(int c){color=c;}public void setAlpha(int a){alpha=a;}public void setColorFilter(ColorFilter f){} }',
 'android/graphics/Rect.java': 'package android.graphics; public class Rect { public int left,top,right,bottom;public Rect(){}public Rect(int a,int b,int c,int d){set(a,b,c,d);}public void set(int a,int b,int c,int d){left=a;top=b;right=c;bottom=d;}public int width(){return right-left;}public int height(){return bottom-top;}public boolean isEmpty(){return width()<=0||height()<=0;} }',
 'android/graphics/RectF.java': 'package android.graphics; public class RectF {public float left,top,right,bottom;public RectF(Rect r){this(r.left,r.top,r.right,r.bottom);}public RectF(RectF r){this(r.left,r.top,r.right,r.bottom);}public RectF(float a,float b,float c,float d){left=a;top=b;right=c;bottom=d;} }',
-'android/graphics/Canvas.java': 'package android.graphics; public class Canvas {public Rect source;public RectF excluded;public int depth,tint,alpha;public int save(){return ++depth;}public void restoreToCount(int v){depth=v-1;}public boolean clipOutRect(float a,float b,float c,float d){excluded=new RectF(a,b,c,d);return true;}public void drawBitmap(Bitmap b,Rect r,RectF d,Paint p){source=new Rect(r.left,r.top,r.right,r.bottom);alpha=p.alpha;}public void drawRect(Rect r,Paint p){tint=p.color;} }',
+'android/graphics/Canvas.java': r'''package android.graphics;
+public class Canvas {
+ public Rect source,destination,clip;public RectF excluded;public int depth,tint,alpha;
+ public int save(){return ++depth;}
+ public void restoreToCount(int v){depth=v-1;}
+ public boolean clipRect(Rect r){clip=new Rect(r.left,r.top,r.right,r.bottom);return true;}
+ public boolean clipOutRect(float a,float b,float c,float d){excluded=new RectF(a,b,c,d);return true;}
+ public void drawBitmap(Bitmap b,Rect r,Rect d,Paint p){
+  source=r;destination=new Rect(d.left,d.top,d.right,d.bottom);alpha=p.alpha;
+ }
+ public void drawRect(Rect r,Paint p){tint=p.color;}
+}''',
 'android/graphics/drawable/Drawable.java': 'package android.graphics.drawable; import android.graphics.*;public abstract class Drawable {private Rect bounds=new Rect();public int invalidations;public Rect getBounds(){return bounds;}public void setBounds(int a,int b,int c,int d){bounds.set(a,b,c,d);}public void invalidateSelf(){invalidations++;}public abstract void draw(Canvas c);public abstract void setAlpha(int a);public abstract void setColorFilter(ColorFilter f);public abstract int getOpacity(); }',
 'WallpaperCropRegression.java': r'''package com.jiusis.mistep;
 import android.graphics.*;
 public class WallpaperCropRegression {
  static int checks;static void check(boolean ok,String why){checks++;if(!ok)throw new AssertionError(why);}
- static void at(WallpaperCropDrawable d,int x,int y,Runnable draw){
-  try {d.getClass().getDeclaredMethod("withScreenOrigin",int.class,int.class,Runnable.class).invoke(d,x,y,draw);}
-  catch(NoSuchMethodException e){draw.run();} // 87 draws the view with its unchanged old source.
-  catch(java.lang.reflect.InvocationTargetException e){throw (RuntimeException)e.getCause();}
-  catch(ReflectiveOperationException e){throw new AssertionError("offscreen wallpaper needs scoped screen origin",e);}
+ static void segment(Bitmap bitmap,int screenW,int screenH,int left,int top,int w,int h,int tint){
+  WallpaperCropDrawable drawable=new WallpaperCropDrawable(bitmap,screenW,screenH,left,top,tint);
+  drawable.setBounds(7,11,w+7,h+11);
+  Canvas canvas=new Canvas();drawable.draw(canvas);
+  check(canvas.clip.left==7&&canvas.clip.top==11&&canvas.clip.width()==w&&canvas.clip.height()==h,
+    "each segment clips to its own drawable bounds");
+  Rect dest=canvas.destination;
+  check(canvas.source==null&&dest.left+left==7&&dest.top+top==11
+    &&dest.width()==screenW&&dest.height()==screenH,
+    "each clip shares the exact full-screen wallpaper transform");
+  check(canvas.tint==tint&&canvas.alpha==255&&canvas.depth==0,"tint and canvas state are preserved");
+  drawable.setScreenOrigin(left+3,top+5);
+  Canvas moved=new Canvas();drawable.draw(moved);
+  check(moved.destination.left==dest.left-3&&moved.destination.top==dest.top-5
+    &&drawable.invalidations==1,"moving a View updates the shared projection");
  }
- static void equal(Canvas a,Canvas b,String why){check(a.source.left==b.source.left&&a.source.top==b.source.top&&a.source.right==b.source.right&&a.source.bottom==b.source.bottom&&a.tint==b.tint&&a.alpha==b.alpha,why);}
  public static void main(String[]args){
-  for(boolean right:new boolean[]{false,true})for(int slot=1;slot<3;slot++)for(int tint:new int[]{0x1fffffff,0x26000000}){
-   var old=MiStepLayout.of(1200,2608,right,2.75f);var next=MiStepLayout.of(1200,2608,!right,2.75f);
-   int[] a=old.cellBounds(slot),b=next.cellBounds(slot);Bitmap bitmap=new Bitmap();
-   var d=new WallpaperCropDrawable(bitmap,1200,2608,a[0],a[1],tint);d.setBounds(0,0,a[2]-a[0],a[3]-a[1]);
-   Canvas before=new Canvas();d.draw(before);
-   Canvas transientFrame=new Canvas();at(d,b[0],b[1],()->d.draw(transientFrame));
-   var steady=new WallpaperCropDrawable(bitmap,1200,2608,b[0],b[1],tint);steady.setBounds(0,0,b[2]-b[0],b[3]-b[1]);Canvas expected=new Canvas();steady.draw(expected);
-   equal(transientFrame,expected,"target temporary frame samples exactly the target steady wallpaper/tint");
-   Canvas after=new Canvas();d.draw(after);equal(before,after,"offscreen draw restores live hint source");
-   check(before.source.left!=transientFrame.source.left,"the old column must not be copied to the target");
-   try {at(d,b[0],b[1],()->{throw new IllegalStateException("draw failed");});throw new AssertionError("exception lost");}catch(IllegalStateException expectedError){}
-   Canvas failed=new Canvas();d.draw(failed);equal(before,failed,"exception also restores live hint source");
-   at(d,b[0],b[1],()->{at(d,a[0],a[1],()->{});Canvas nested=new Canvas();d.draw(nested);equal(expected,nested,"nested rendering restores its enclosing source");});
-   check(d.invalidations==0,"offscreen origin changes must not schedule live Host frames");
+  for(int tint:new int[]{0x1fffffff,0x26000000}){
+   Bitmap bitmap=new Bitmap();
+   segment(bitmap,3048,2032,0,90,763,516,tint);
+   segment(bitmap,3048,2032,763,90,762,516,tint);
+   segment(bitmap,1200,2608,897,655,303,650,tint);
+   segment(bitmap,1200,2608,897,1305,303,653,tint);
   }
   var d=new WallpaperCropDrawable(new Bitmap(),3048,2032,2144,606,0x1fffffff);
   d.setBounds(0,0,904,1426);var hole=new RectF(1000,300,3048,2032);d.setMainHole(hole);hole.left=0;

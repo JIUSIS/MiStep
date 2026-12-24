@@ -1,33 +1,43 @@
-"""Execute actual capture cleanup on root-denied/missing files, independent of Android."""
+"""Exercise legacy recording cleanup without reading its contents."""
 from pathlib import Path
 import subprocess
 def run(root,out,jdk):
     folder=out/'native-capture-failure'
     files={
         'android/content/SharedPreferences.java':'''package android.content; public class SharedPreferences {
-public String getString(String k,String d){return d;}public Editor edit(){return new Editor();}
-public static class Editor {public Editor putString(String k,String v){return this;}public Editor putLong(String k,long v){return this;}
-public Editor remove(String k){return this;}public void apply(){}}}''',
+public String token="", sources="old";
+public String getString(String k,String d){return k.equals("token")?token:d;}
+public Editor edit(){return new Editor();}
+public class Editor {public Editor remove(String k){
+if(k.equals("token"))token="";if(k.equals("sources"))sources="";return this;}
+public void apply(){}}}''',
         'android/content/Context.java':'''package android.content;public class Context {
-public java.io.File getCacheDir(){return new java.io.File(System.getProperty("capture.cache"));}
-public SharedPreferences getSharedPreferences(String n,int mode){return new SharedPreferences();}}''',
+public final SharedPreferences prefs=new SharedPreferences();
+public SharedPreferences getSharedPreferences(String n,int mode){return prefs;}}''',
         'com/jiusis/mistep/RuntimeDiagnosticCollector.java':'''package com.jiusis.mistep; class RuntimeDiagnosticCollector {
+static int calls;static boolean allowed;
 static RuntimeDiagnosticBundle.Part command(String name,String scope,String script,int seconds) {
-if(script.contains("pkill")||script.contains("killall"))throw new AssertionError("global session mutation");
-return new RuntimeDiagnosticBundle.Part(name,"ERROR",scope,"root unavailable",1,1);}}''',
-        'com/jiusis/mistep/NativeCaptureFailureTest.java':'''package com.jiusis.mistep;import java.util.*;
+calls++;
+if(script.contains("pkill")||script.contains("killall")||script.contains("rm -r"))throw new AssertionError("global session mutation");
+if(!script.contains("/proc/$p/cmdline")||!script.contains("system-logcat.txt.3"))throw new AssertionError("stop or cleanup omitted");
+if(script.contains("cat '/data/local/tmp/mistep-diagnostics-0123456789abcdef0123456789abcdef/system-logcat.txt"))throw new AssertionError("raw log read");
+return new RuntimeDiagnosticBundle.Part(name,allowed?"OK":"ERROR",scope,allowed?"clean\\n":"root unavailable",allowed?0:1,1);}}''',
+        'com/jiusis/mistep/NativeCaptureFailureTest.java':'''package com.jiusis.mistep;
 public class NativeCaptureFailureTest {public static void main(String[] args){
 var context=new android.content.Context();
-var s=new RuntimeSystemTrace.Session("0123456789abcdef0123456789abcdef");
-RuntimeSystemTrace.finish(context,s);
-if(s.parts.size()!=8)throw new AssertionError("Failure evidence omitted: "+s.parts.size());
-if(s.parts.stream().noneMatch(p->p.name.equals("31-system-logcat.3.txt")))throw new AssertionError("Rotation file index");
-var bundle=new RuntimeDiagnosticBundle("test",s.parts,s.attachments);
-if(!bundle.status().contains("8"))throw new AssertionError("Failure state hidden");
-RuntimeSystemTrace.finish(context,s);
-if(s.parts.size()!=8)throw new AssertionError("Non-idempotent stop");
-try{new RuntimeSystemTrace.Session("../external");throw new AssertionError();}catch(IllegalArgumentException expected){}
-System.out.println("Production native capture missing/root-denied/rotated-log/idempotence checks passed");
+context.prefs.token="../external";
+RuntimeSystemTrace.discardPrevious(context);
+if(RuntimeDiagnosticCollector.calls!=0)throw new AssertionError("Invalid token accepted");
+context.prefs.token="0123456789abcdef0123456789abcdef";
+RuntimeSystemTrace.discardPrevious(context);
+if(RuntimeDiagnosticCollector.calls!=1||context.prefs.token.isEmpty())throw new AssertionError("Lost retry on denied root");
+RuntimeDiagnosticCollector.allowed=true;
+RuntimeSystemTrace.discardPrevious(context);
+if(RuntimeDiagnosticCollector.calls!=2||!context.prefs.token.isEmpty()||!context.prefs.sources.isEmpty())
+    throw new AssertionError("Session kept after success");
+RuntimeSystemTrace.discardPrevious(context);
+if(RuntimeDiagnosticCollector.calls!=2)throw new AssertionError("Non-idempotent cleanup");
+System.out.println("Production legacy cleanup preserves retry, scopes paths and discards raw files");
 }}'''
     }
     folder.mkdir(parents=True,exist_ok=True)
@@ -37,4 +47,4 @@ System.out.println("Production native capture missing/root-denied/rotated-log/id
     subprocess.run([str(jdk/'javac.exe'),'-encoding','UTF-8','--release','17','-d',str(folder),
         *[str(folder/name)for name in files],
         *[str(source/name)for name in ['RuntimeSystemTrace.java','RuntimeTraceFormat.java','RuntimeDiagnosticBundle.java','RuntimeLogText.java']]],check=True)
-    subprocess.run([str(jdk/'java.exe'),'-Dcapture.cache='+str(folder/'cache'),'-cp',str(folder),'com.jiusis.mistep.NativeCaptureFailureTest'],check=True)
+    subprocess.run([str(jdk/'java.exe'),'-cp',str(folder),'com.jiusis.mistep.NativeCaptureFailureTest'],check=True)

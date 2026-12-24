@@ -11,6 +11,8 @@ final class MiStepTopNativeCaption {
             new java.util.WeakHashMap<Object, Boolean>());
     private static final java.util.Set<Object> legacyControllers = java.util.Collections.newSetFromMap(
             new java.util.WeakHashMap<Object, Boolean>());
+    private static final java.util.Set<Object> os1Decorations = java.util.Collections.newSetFromMap(
+            new java.util.WeakHashMap<Object, Boolean>());
 
     static void install(ClassLoader loader) {
         try {
@@ -86,7 +88,41 @@ final class MiStepTopNativeCaption {
             });
             XposedBridge.log("MiStepProbe: upper legacy caption scope installed after newer shape failed: "+newerError);
         } catch(Throwable error) {
-            XposedBridge.log("MiStepProbe: upper native caption hooks unavailable: "+error);
+            installOs1(loader, error);
+        }
+    }
+
+    private static void installOs1(ClassLoader loader, Throwable legacyError) {
+        String prefix = "com.android.wm.shell.miuimultiwinswitch.miuiwindowdecor.";
+        try {
+            Class<?> base = XposedHelpers.findClass(prefix + "MiuiBaseWindowDecoration", loader);
+            Class<?> model = XposedHelpers.findClass(prefix + "MiuiWindowDecorViewModel", loader);
+            XposedHelpers.findAndHookMethod(base, "shouldHideCaption", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    if (os1Task(p.thisObject) != null) p.setResult(true);
+                }
+            });
+            XposedBridge.hookAllConstructors(base, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam p) {
+                    if (!p.hasThrowable()) synchronized (os1Decorations) { os1Decorations.add(p.thisObject); }
+                }
+            });
+            // OS1 的输入入口在 ViewModel，用同一个真实任务绑定检查拦截范围。
+            for (String name : new String[]{"onFreeformCaptionClicked", "touchedWindowHasCaption"}) {
+                XposedHelpers.findAndHookMethod(model, name, int.class, new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        try {
+                            Object decorators = XposedHelpers.getObjectField(p.thisObject, "mWindowDecorByTaskId");
+                            Object decoration = XposedHelpers.callMethod(decorators, "get", p.args[0]);
+                            if (decoration != null && os1Task(decoration) != null)
+                                p.setResult("touchedWindowHasCaption".equals(name) ? Boolean.FALSE : null);
+                        } catch (RuntimeException | LinkageError ignored) { }
+                    }
+                });
+            }
+            XposedBridge.log("MiStepProbe: upper OS1 native caption scope installed");
+        } catch (Throwable error) {
+            XposedBridge.log("MiStepProbe: upper native caption hooks unavailable: " + legacyError + ", " + error);
         }
     }
 
@@ -129,6 +165,33 @@ final class MiStepTopNativeCaption {
                 XposedBridge.log("MiStepProbe: upper legacy caption queue: "+error);
             }
         }
+        synchronized (os1Decorations) { current = os1Decorations.toArray(); }
+        for (Object decoration : current) {
+            if (os1Task(decoration) == null) continue;
+            try {
+                java.util.concurrent.Executor executor = (java.util.concurrent.Executor)
+                        XposedHelpers.getObjectField(decoration, "mMainExecutor");
+                executor.execute(() -> {
+                    try {
+                        Object task = os1Task(decoration);
+                        Object surface = XposedHelpers.getObjectField(decoration, "mCaptionContainerSurface");
+                        if (task != null && surface != null)
+                            XposedHelpers.callMethod(decoration, "relayout", task);
+                    } catch (Throwable error) {
+                        XposedBridge.log("MiStepProbe: upper OS1 caption refresh: " + error);
+                    }
+                });
+            } catch (Throwable error) {
+                XposedBridge.log("MiStepProbe: upper OS1 caption queue: " + error);
+            }
+        }
+    }
+
+    private static Object os1Task(Object decoration) {
+        try {
+            Object task = XposedHelpers.getObjectField(decoration, "mTaskInfo");
+            return MiStepHost.ownsTopNativeCaption(task) ? task : null;
+        } catch (RuntimeException | LinkageError ignored) { return null; }
     }
 
     private static boolean needsRefresh(Object controller) {

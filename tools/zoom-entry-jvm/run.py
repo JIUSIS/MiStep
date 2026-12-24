@@ -17,6 +17,9 @@ actual = source[start:pos]
 body = r'''package com.jiusis.mistep;
 public class ZoomEntryRegression {
  static boolean sZoomed,sFullscreenRotationActive,sZoomFrameApply;static int sNativeLandscapeState;static long topWorkspaceGeneration;static float sZoomScale=1,sZoomOffsetX,sZoomOffset;
+ static final ThreadLocal<Boolean> sApplyingOwnMagnificationSpec=new ThreadLocal<>();
+ static Object sWmsContext;
+ static void retryBridgeRegistrations(Object context){}
  static ZoomTarget sZoomTarget;static Object sDisplayContent;static ZoomCommit sLiveZoomCommit;static int callbacks,nativeSuspensions,refreshes;static boolean failRotation;
  static class Looper {static final Object MAIN=new Object();static Object current=MAIN;static Object myLooper(){return current;}}
  static class Handler {Object getLooper(){return Looper.MAIN;}void post(Runnable r){r.run();}}
@@ -77,5 +80,6 @@ for name,code in fixtures.items():
  if not name.startswith('de/'):continue
  p=out/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(code,encoding='utf-8');extra.append(str(p))
 extra.append(str(src/'MiStepKeyguardZoom.java'))
+extra.append(str(src/'MiStepTransactionCommit.java'))
 subprocess.run([str(jdk/'javac.exe'),'-encoding','UTF-8','--release','17','-d',str(out),str(target),str(src/'NativeLandscapePolicy.java'),*extra],check=True)
 subprocess.run([str(jdk/'java.exe'),'-cp',str(out),'com.jiusis.mistep.ZoomEntryRegression'],check=True)

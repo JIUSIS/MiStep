@@ -14,6 +14,7 @@ shared = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.
 helper = shared["de/robv/android/xposed/XposedHelpers.java"]
 helper = helper[:-1] + r'''
  public static Class<?> findClass(String n,ClassLoader l){try{return Class.forName(n,true,l);}catch(Exception e){throw new RuntimeException(e);}}
+ public static Object callStaticMethod(Class<?> c,String n,Object...a){try{for(var m:c.getDeclaredMethods())if(m.getName().equals(n)&&m.getParameterCount()==a.length){m.setAccessible(true);return m.invoke(null,a);}throw new NoSuchMethodException(n);}catch(Exception e){throw new RuntimeException(e);}}
  public static void setIntField(Object o,String n,int v){try{Field f=o.getClass().getDeclaredField(n);f.setAccessible(true);f.setInt(o,v);}catch(Exception e){throw new RuntimeException(e);}}
  public static Object newInstance(Class<?> c,Object...a){try{for(var k:c.getDeclaredConstructors())if(k.getParameterCount()==a.length){k.setAccessible(true);return k.newInstance(a);}throw new IllegalStateException("constructor");}catch(Exception e){throw new RuntimeException(e);}}
 }'''
@@ -89,7 +90,7 @@ for name, content in FILES.items():
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     sources.append(str(path))
-for name in ["MiStepImeViewport", "MiStepImePolicy", "MiStepSideRoleChange",
+for name in ["MiStepImeViewport", "MiStepDisplayFrames", "MiStepImePolicy", "MiStepSideRoleChange",
              "ZoomChannelState", "ZoomCommand", "ZoomAnimCommand"]:
     sources.append(str(ROOT / f"module/src/main/java/com/jiusis/mistep/{name}.java"))
 subprocess.run([str(JDK / "javac.exe"), "-encoding", "UTF-8", "--release", "17",

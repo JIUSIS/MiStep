@@ -253,7 +253,9 @@ final class MiStepWarmup {
         String[] types = {
             "com.android.wm.shell.taskview.TaskView",
             "com.android.wm.shell.taskview.TaskViewTaskController",
-            "com.android.wm.shell.taskview.TaskViewTransitions"
+            "com.android.wm.shell.taskview.TaskViewTransitions",
+            "com.android.wm.shell.TaskView",
+            "com.android.wm.shell.TaskViewTransitions"
         };
         for (String name : types) {
             try { Class.forName(name, false, loader); }

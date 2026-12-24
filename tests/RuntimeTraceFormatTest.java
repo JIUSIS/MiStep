@@ -82,9 +82,9 @@ public final class RuntimeTraceFormatTest {
             try{new RuntimeDiagnosticBundle.Attachment("../outside.pftrace",trace,"OK","");throw new AssertionError();}catch(IllegalArgumentException expected){checks++;}
         }finally{trace.delete();}
         String boot="01234567-0123-0123-0123-012345678901";
-        var process=new RuntimeDiagnosticBundle.Part("04-processes.txt","OK","","bootId="+boot+"\nserverPID=41\nsystemUiPID=52\nversionName=test\n",0,0);
-        var server=new RuntimeDiagnosticBundle.Part("24-loaded-server.txt","OK","","bootId="+boot+"\npid=41\n=== attached to system_server (android) build=test end ===\n",0,0);
-        var ui=new RuntimeDiagnosticBundle.Part("25-loaded-systemui.txt","OK","","bootId="+boot+"\npid=52\n=== attached to com.android.systemui build=test end ===\n",0,0);
+        var process=new RuntimeDiagnosticBundle.Part("04-processes.txt","OK","","bootId="+boot+"\nserverPID=41\nsystemUiPID=52\nversionName=test\nversionCode=101\n",0,0);
+        var server=new RuntimeDiagnosticBundle.Part("24-loaded-server.txt","OK","","bootId="+boot+"\npid=41\n=== attached to system_server (android) build=test test-101 ===\n",0,0);
+        var ui=new RuntimeDiagnosticBundle.Part("25-loaded-systemui.txt","OK","","bootId="+boot+"\npid=52\n=== attached to com.android.systemui build=test test-101 ===\n",0,0);
         check(RuntimeDiagnosticBundle.analyze(List.of(process,server,ui)).status.equals("OK"));
         var stale=new RuntimeDiagnosticBundle.Part(ui.name,"OK","",ui.text.replace(boot,"different-boot"),0,0);
         check(RuntimeDiagnosticBundle.analyze(List.of(process,server,stale)).status.equals("INCOMPLETE"));

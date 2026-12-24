@@ -28,11 +28,13 @@ public final class WorkspaceDisplayPolicyTest {
                 check(top.blankBottom-top.blankTop<=Math.round(160*density));
                 check(top.controlWidth==w-2*top.edge && top.controlWidth<=w);
                 int controlsWidth=(top.controlWidth-Math.round(12*density))/2;
-                ControlCenterGeometry controls=new ControlCenterGeometry(controlsWidth,top.blankBottom-top.blankTop,Math.round(8*density));
-                check(controls.networkWidth>0 && controls.cardTop>=0);
-                check(controls.brightnessLeft+controls.sliderWidth<=controlsWidth);
-                check(controls.scanLeft-controls.codeWidth-controls.codeGap>=controls.networkWidth);
-                check(controls.scanLeft+2*controls.codeWidth+controls.codeGap<=controls.volumeLeft);
+                ControlCenterGeometry controls=new ControlCenterGeometry(controlsWidth,
+                        top.blankBottom-top.blankTop,density,0);
+                check(controls.islandPlateWidth()>=0 && controls.titleHeight>=0);
+                check(controls.capsuleLeft==controls.islandPlateLeft()+controls.islandPlateWidth()+controls.blockGap);
+                check(controls.sliderRight()<=controlsWidth);
+                check(controls.tileLeft(3)+controls.tileWidth(3)<=controls.capsuleLeft);
+                check(controls.tileLeft(9)+controls.tileWidth(9)<=controls.sliderLeft(0));
             }
         }
         System.out.println("WorkspaceDisplayPolicy checks="+checks+" passed");

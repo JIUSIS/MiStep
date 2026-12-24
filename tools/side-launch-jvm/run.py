@@ -11,6 +11,8 @@ text = (SOURCE_ROOT / 'module/src/main/java/com/jiusis/mistep/MiStepHost.java').
 start = text.index('    private void startSlot(final Slot slot, Intent launch, String label)')
 end = text.index('    private static void callHidden(', start)
 method = text[start:end]
+compat = (SOURCE_ROOT / 'module/src/main/java/com/jiusis/mistep/ActivityOptionsCompat.java').read_text(encoding='utf-8')
+compat = compat[compat.index('final class ActivityOptionsCompat'):].replace('final class', 'static final class', 1)
 OUT.mkdir(parents=True, exist_ok=True)
 source = OUT / 'SideLaunchReplay.java'
 source.write_text(r'''
@@ -48,10 +50,22 @@ public class SideLaunchReplay {
  }
  static class ActivityOptions {
   static final int MODE_BACKGROUND_ACTIVITY_START_ALLOWED=1;
+  static boolean missingCreator;
   int creator,sender,mode;boolean remove=true;
   static ActivityOptions makeBasic(){return new ActivityOptions();}
-  ActivityOptions setPendingIntentCreatorBackgroundActivityStartMode(int v){creator=v;return this;}
-  ActivityOptions setPendingIntentBackgroundActivityStartMode(int v){sender=v;return this;}
+  ActivityOptions setPendingIntentCreatorBackgroundActivityStartMode(int v){
+   if(Build.VERSION.SDK_INT==33)throw new AssertionError("modern creator on Android 13");
+   if(missingCreator)throw new NoSuchMethodError();
+   creator=v;return this;
+  }
+  ActivityOptions setPendingIntentBackgroundActivityStartMode(int v){
+   if(Build.VERSION.SDK_INT==33)throw new AssertionError("modern sender on Android 13");
+   sender=v;return this;
+  }
+  void setPendingIntentBackgroundActivityLaunchAllowed(boolean allowed){
+   if(Build.VERSION.SDK_INT!=33)throw new AssertionError("legacy sender on modern Android");
+   sender=allowed?1:0;
+  }
   Map<String,Integer> toBundle(){return Map.of("creator",creator,"sender",sender);}
  }
  static class PendingIntent {
@@ -68,11 +82,14 @@ public class SideLaunchReplay {
   PendingIntent pi;Intent intent;ActivityOptions opts;Rect rect;int starts;
   public void startActivity(PendingIntent p,Intent i,ActivityOptions o,Rect r){starts++;pi=p;intent=i;opts=o;rect=r;}
  }
- static class Slot {
+  void cancelAllSideLaunchPops(){}
+ void cancelSideLaunchPop(Slot slot,boolean restoreSurface){}
+ void beginSideLaunchPopBackdrop(Slot slot){}
+static class Slot {boolean launchPopPending;boolean launchPopDeferCompact;long launchPopGeneration;Object launchPopAnimator;float launchPopFactor=1f;float launchPopAlpha=1f;Object launchPopBackdrop;Object launchPopLease;
   int index=1,modeRepairAttempts;boolean promoting,launching=true,modeAdmissionPending;
   long modeGuardUntil;String pkg;NativeView view=new NativeView();
  }
-''' + method + r'''
+''' + compat + method + r'''
  public static void main(String[]args){
   SideLaunchReplay host=new SideLaunchReplay();Slot slot=new Slot();Intent intent=new Intent();
   host.startSlot(slot,intent,"test");NativeView v=slot.view;
@@ -92,6 +109,22 @@ public class SideLaunchReplay {
   legacy.startSlot(old,new Intent(),"api35");
   check(old.view.starts==1&&old.view.pi.options.get("creator")==1&&old.view.opts.sender==1,
     "API35 must explicitly opt in using its supported mode, never unknown mode 4");
+  Build.VERSION.SDK_INT=34;
+  Slot api34=new Slot();
+  legacy.startSlot(api34,new Intent(),"api34");
+  check(api34.view.starts==1&&api34.view.pi.options.get("creator")==1&&api34.view.opts.sender==1,
+    "API34 preserves the modern opt-in where both methods are available");
+  ActivityOptions.missingCreator=true;
+  Slot xaga=new Slot();
+  legacy.startSlot(xaga,new Intent(),"xaga api34");
+  check(xaga.view.starts==1&&xaga.view.pi.options.get("creator")==0&&xaga.view.opts.sender==1,
+    "xaga API34 defaults the absent creator setting without dropping the launch");
+  Slot api33=new Slot();
+  Build.VERSION.SDK_INT=33;
+  legacy.startSlot(api33,new Intent(),"api33");
+  check(api33.view.starts==1&&api33.view.pi.options.get("creator")==0&&api33.view.opts.sender==1,
+    "API33 leaves creator foreground policy in place and uses the boolean sender option");
+  ActivityOptions.missingCreator=false;
   for(int gate=0;gate<3;gate++){
    SideLaunchReplay stopped=new SideLaunchReplay();Slot s=new Slot();int before=PendingIntent.creations;
    if(gate==0)stopped.scene=0;if(gate==1)s.promoting=true;if(gate==2)s.index=7;
@@ -100,7 +133,8 @@ public class SideLaunchReplay {
    check(!s.launching,"inactive launch remains busy");
   }
   Build.VERSION.SDK_INT=37;
-  check(visibleHostBackgroundStartMode()==4,"new Android versions must retain visible-only mode");
+  check(ActivityOptionsCompat.allowPendingIntentBackgroundStart(ActivityOptions.makeBasic(),false).sender==4,
+    "new Android versions must retain visible-only mode");
   System.out.println("actual Host side launch boundary checks="+checks+" passed; native BAL/device validation separate");
  }
 }

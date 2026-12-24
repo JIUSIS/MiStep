@@ -76,10 +76,12 @@ public final class MediaLyricsBindingTest {
     }
 }
 class MiStepNativeMedia {
-    final Holder controller = new Holder();
+    Holder controller = new Holder();
     static final Object MAIN = new Object();
     boolean active = true, bound = true, inFlight, legacy;
     int clears, prepares, refreshes;
+    Unified unified;
+    Object unifiedData;
     MediaController lyricController;
     MediaController.Callback lyricCallback;
     PlaybackState lyricPlayback;
@@ -89,8 +91,20 @@ class MiStepNativeMedia {
     void renderLyric() {}
     void prepareLyricLookup(MediaMetadata value) {prepares++;}
     void refreshLyrics() {refreshes++;}
+    boolean usesA13LegacyMedia() {return false;}
+    void refreshUnifiedArtwork() {}
+    long unifiedDuration() {return 0;}
+    long statePosition(PlaybackState state, boolean playing) {return 0;}
+    void scheduleUnifiedProgress(boolean playing) {}
+    void stopUnifiedProgress() {}
+    void resetUnifiedEmpty() {}
     static String readLyrics(MediaMetadata metadata, Bundle extras) {return metadata!=null?metadata.lyrics:extras!=null?extras.lyrics:"";}
 __PRODUCTION_METHOD__
+}
+class Unified {
+    void showEmpty() {}
+    void setPlaying(boolean value) {}
+    void setPosition(long positionMs, long durationMs) {}
 }
 class Holder {MediaController mediaController, mController;}
 class XposedHelpers {static Object getObjectField(Object holder,String name) {
@@ -98,7 +112,7 @@ class XposedHelpers {static Object getObjectField(Object holder,String name) {
 }}
 class MediaMetadata {final String lyrics; MediaMetadata(String value){lyrics=value;}}
 class Bundle {final String lyrics; Bundle(String value){lyrics=value;}}
-class PlaybackState {}
+class PlaybackState {static final int STATE_PLAYING = 3; int getState() {return 0;}}
 class MediaController {
     final Token token;
     int registrations;

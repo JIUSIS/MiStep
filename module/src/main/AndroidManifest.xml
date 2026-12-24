@@ -1,14 +1,78 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.jiusis.mistep" android:versionCode="1000257" android:versionName="1.0.4">
-  <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="37" />
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.jiusis.mistep" android:versionCode="1010000" android:versionName="1.1.0">
+  <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="37" />
   <uses-permission android:name="android.permission.INTERNET" />
+  <permission android:name="com.jiusis.mistep.permission.DRAG_CACHE" android:protectionLevel="signature" />
+  <uses-permission android:name="com.jiusis.mistep.permission.DRAG_CACHE" />
+  <permission android:name="com.jiusis.mistep.permission.CONTROL_WORKSPACE" android:protectionLevel="signature" />
+  <uses-permission android:name="com.jiusis.mistep.permission.CONTROL_WORKSPACE" />
   <application android:hasCode="true" android:extractNativeLibs="false" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:label="Mi Step">
     <provider android:name=".WorkspaceSettingsProvider" android:authorities="com.jiusis.mistep.settings" android:directBootAware="true" android:exported="true" />
-    <activity android:name=".SettingsActivity" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout" android:exported="true" android:theme="@style/Theme.MiStep.Settings" />
+    <provider android:name=".MiStepDragImageProvider" android:authorities="com.jiusis.mistep.drag"
+        android:exported="true" android:grantUriPermissions="true">
+      <!-- Acquiring the provider for caller-checked call() does not grant access to image paths. -->
+      <path-permission android:pathPrefix="/" android:readPermission="com.jiusis.mistep.permission.DRAG_CACHE"
+          android:writePermission="com.jiusis.mistep.permission.DRAG_CACHE" />
+    </provider>
+    <activity android:name=".SettingsActivity" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout"
+        android:enableOnBackInvokedCallback="true" android:exported="true" android:theme="@style/Theme.MiStep.Settings">
+      <intent-filter>
+        <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
+        <category android:name="android.intent.category.DEFAULT" />
+      </intent-filter>
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="de.robv.android.xposed.category.MODULE_SETTINGS" />
+      </intent-filter>
+    </activity>
+    <activity android:name=".LauncherActivity"
+        android:exported="true"
+        android:excludeFromRecents="true"
+        android:noHistory="true"
+        android:launchMode="singleInstance"
+        android:taskAffinity="com.jiusis.mistep.launcher"
+        android:theme="@style/Theme.MiStep.LauncherTrampoline" />
+    <activity-alias android:name=".LauncherEntry"
+        android:targetActivity=".LauncherActivity"
+        android:enabled="true"
+        android:exported="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:label="Mi Step">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+      <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
+    </activity-alias>
+    <service android:name=".MiStepTileService"
+        android:exported="true"
+        android:icon="@drawable/ic_qs_mistep"
+        android:label="Mi Step"
+        android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+      <intent-filter>
+        <action android:name="android.service.quicksettings.action.QS_TILE" />
+      </intent-filter>
+      <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="true" />
+    </service>
+    <activity android:name=".MiStepShareProxyActivity" android:exported="false"
+android:excludeFromRecents="true" android:theme="@android:style/Theme.Translucent.NoTitleBar"
+android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout" />
+<activity android:name=".MiStepDragPicker" android:exported="false"
+        android:excludeFromRecents="true" android:theme="@android:style/Theme.Material.NoActionBar" />
+    <activity android:name=".MiStepDragTextActivity" android:exported="true"
+        android:excludeFromRecents="true" android:label="@string/drag_selection"
+        android:theme="@android:style/Theme.Material.Dialog.NoActionBar">
+      <intent-filter>
+        <action android:name="android.intent.action.PROCESS_TEXT" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <data android:mimeType="text/plain" />
+      </intent-filter>
+    </activity>
     <!-- Settings scope provides only the native module settings entry. -->
     <meta-data android:name="xposedmodule" android:value="true" />
     <meta-data android:name="xposeddescription" android:value="Mi Step：系统主区域缩放与三个真实副任务。" />
     <meta-data android:name="xposedminversion" android:value="82" />
-    <meta-data android:name="xposedscope" android:value="android;com.android.systemui;com.android.settings" />
+    <meta-data android:name="xposedscope" android:value="android;com.android.systemui;com.android.settings;com.miui.contentcatcher;com.miui.contentextension" />
   </application>
 </manifest>

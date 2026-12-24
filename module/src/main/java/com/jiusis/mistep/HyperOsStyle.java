@@ -33,11 +33,6 @@ final class HyperOsStyle {
         return selected ? CONTROL_ACCENT : dark(context) ? 0xff363940 : 0xffe5e8ee;
     }
 
-    static int nativeGlyphFill(Context context, boolean selected) {
-        // OEM QS artwork and the two code symbols use white foreground strokes.
-        return selected ? CONTROL_ACCENT : dark(context) ? 0xff454a54 : 0xff68717e;
-    }
-
     /** Shared tonal surface and bounded ripple for workspace and settings actions. */
     static Drawable controlButton(Context context, boolean selected, float radius) {
         GradientDrawable base = new GradientDrawable();
@@ -115,19 +110,45 @@ final class HyperOsStyle {
         return dark(context) ? 637534208 : 536870911;
     }
 
-    static Bitmap blurredWallpaper(Context context, int i, int i2) throws Exception {
+    /** 未做 CPU 模糊的清晰壁纸：硬件液态玻璃要自己模糊，静态底图必须保持清晰。 */
+    static Bitmap clearWallpaper(Context context, int width, int height) throws Exception {
         Drawable drawable;
-        if (i <= 0 || i2 <= 0 || (drawable = WallpaperManager.getInstance(context).getDrawable()) == null) {
+        if (width <= 0 || height <= 0 || (drawable = WallpaperManager.getInstance(context).getDrawable()) == null) {
             return null;
         }
-        Bitmap bitmapCreateBitmap = Bitmap.createBitmap(i, i2, Bitmap.Config.ARGB_8888);
-        Canvas canvas = new Canvas(bitmapCreateBitmap);
-        drawable.setBounds(0, 0, i, i2);
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bitmap);
+        drawable.setBounds(0, 0, width, height);
         drawable.draw(canvas);
+        return bitmap;
+    }
+
+    static Bitmap blurredWallpaper(Context context, int i, int i2) throws Exception {
+        Bitmap clear = clearWallpaper(context, i, i2);
+        if (clear == null) return null;
         try {
-            return blurredBitmap(bitmapCreateBitmap, i, i2);
+            return blurredBitmap(clear, i, i2);
         } finally {
-            bitmapCreateBitmap.recycle();
+            clear.recycle();
+        }
+    }
+
+    /** A small blur for the strip behind the glass, not for the glass or its controls. */
+    static Bitmap softlyBlurredWallpaper(Bitmap wallpaper) {
+        if (wallpaper == null || wallpaper.isRecycled()) return null;
+        int width = Math.max(1, wallpaper.getWidth() / 3);
+        int height = Math.max(1, wallpaper.getHeight() / 3);
+        Bitmap soft = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        try {
+            new Canvas(soft).drawBitmap(wallpaper, (Rect) null, new RectF(0, 0, width, height),
+                    new Paint(Paint.FILTER_BITMAP_FLAG));
+            int[] pixels = new int[width * height];
+            soft.getPixels(pixels, 0, width, 0, 0, width, height);
+            soft.setPixels(boxBlur(pixels, width, height, 2), 0, width, 0, 0, width, height);
+            return soft;
+        } catch (RuntimeException | Error failure) {
+            soft.recycle();
+            throw failure;
         }
     }
 

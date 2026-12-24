@@ -1,511 +1,503 @@
 package com.jiusis.mistep;
 
 import android.content.Context;
-import android.graphics.Outline;
+import android.content.res.ColorStateList;
 import android.graphics.Canvas;
-import android.graphics.ColorFilter;
+import android.graphics.Bitmap;
 import android.graphics.Paint;
-import android.graphics.PixelFormat;
+import android.graphics.Path;
+import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.Drawable;
-import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.AnimatedVectorDrawable;
-import android.graphics.drawable.DrawableWrapper;
-import android.graphics.drawable.LayerDrawable;
-import android.view.Gravity;
-import android.view.LayoutInflater;
+import android.view.MotionEvent;
 import android.view.View;
-import android.view.ViewGroup;
-import android.view.ViewOutlineProvider;
-import android.widget.FrameLayout;
-import android.widget.ImageView;
-import android.widget.LinearLayout;
-import android.widget.SeekBar;
-import android.widget.TextView;
-import java.lang.ref.WeakReference;
-import de.robv.android.xposed.XC_MethodHook;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.Button;
 import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
 
-/** Independent views from the loaded OEM plugin, never reparent the system's views. */
+/** MiStep 磁贴与竖向液柱滑杆：材质、色阶与手势都在这里收口。 */
 final class MiStepOs4Controls {
-    private static WeakReference<Context> plugin = new WeakReference<>(null);
     private static int failures = 4;
 
-    static void install(ClassLoader loader) {
-        try {
-            Class<?> instance = XposedHelpers.findClass("com.android.systemui.shared.plugins.PluginInstance", loader);
-            XposedHelpers.findAndHookMethod(instance, "loadPlugin", new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    if (p.hasThrowable()) return;
-                    try {
-                        Context context = pluginContext(p.thisObject);
-                        if (context != null && "miui.systemui.plugin".equals(context.getPackageName())) {
-                            // This loader and theme belong to the initialized OEM plugin.
-                            XposedHelpers.findClass("miui.systemui.controlcenter.widget.VerticalSeekBar", context.getClassLoader());
-                            plugin = new WeakReference<>(context);
+    /** 开启态图标统一白标，压在彩玻上。 */
+    private static final int ON_INK = 0xfff8fbff;
+    private static final float ICON_DP = 26f;
+
+    static final class Tile extends View {
+        private final MiStepControlSurface material;
+        private final MiStepControlsIcon icon;
+        private final Paint dot = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final int action;
+        private final boolean code, nativeTile;
+        private boolean toggle;
+        private Bitmap nativeIcon;
+        private final Rect nativeInk = new Rect();
+        private final Paint nativePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final RectF nativeBounds = new RectF();
+        private int state = 1;
+
+        Tile(Context context, int action, String label, MiStepControlSurface.Backdrop backdrop) {
+            this(context, action, label, backdrop, false);
+        }
+
+        Tile(Context context, int action, String label, MiStepControlSurface.Backdrop backdrop, boolean nativeTile) {
+            super(context);
+            this.action = action;
+            this.nativeTile = nativeTile;
+            if (nativeTile) state = 0;
+            material = new MiStepControlSurface(this, backdrop);
+            material.setGlassButton(true);
+            // 小按键走轻量纯平玻璃，绝不与父容器的原生玻璃叠成两层灰白。
+            material.setFlat(true);
+            code = ControlCenterTiles.isCode(action);
+            toggle = action >= WorkspaceOptions.WIFI && action <= WorkspaceOptions.VPN
+                    || action == WorkspaceOptions.DND || action == WorkspaceOptions.ROTATION_LOCK;
+            icon = new MiStepControlsIcon(nativeTile ? MiStepIconButton.SETTINGS : symbol(action));
+            setContentDescription(label);
+            setTooltipText(label);
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
+            setFocusable(true);
+            setBackground(new RippleDrawable(ColorStateList.valueOf(
+                    HyperOsStyle.dark(context) ? 0x28ffffff : 0x1c19293c), material, null));
+            applyState();
+        }
+
+        void setNativeState(MiStepSystemActions.NativeState value) {
+            if (!nativeTile) return;
+            setContentDescription(value.label());
+            setTooltipText(value.label());
+            toggle = value.toggle();
+            state = value.state();
+            nativeIcon = null;
+            nativeInk.setEmpty();
+            Drawable drawable = value.icon();
+            if (drawable != null) {
+                Bitmap iconBitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888);
+                Rect old = new Rect(drawable.getBounds());
+                try {
+                    int w = Math.max(1, drawable.getIntrinsicWidth());
+                    int h = Math.max(1, drawable.getIntrinsicHeight());
+                    float scale = 64f / Math.max(w, h);
+                    int width = Math.round(w * scale), height = Math.round(h * scale);
+                    drawable.setBounds((64 - width) / 2, (64 - height) / 2,
+                            (64 + width) / 2, (64 + height) / 2);
+                    drawable.draw(new Canvas(iconBitmap));
+                    int[] pixels = new int[64 * 64];
+                    iconBitmap.getPixels(pixels, 0, 64, 0, 0, 64, 64);
+                    for (int y = 0; y < 64; y++) {
+                        for (int x = 0; x < 64; x++) {
+                            if ((pixels[y * 64 + x] >>> 24) > 24)
+                                nativeInk.union(x, y, x + 1, y + 1);
                         }
-                    } catch (Throwable e) { failed("capture", e); }
+                    }
+                    if (!nativeInk.isEmpty()) nativeIcon = iconBitmap;
+                } catch (RuntimeException unavailable) {
+                    nativeInk.setEmpty();
+                } finally {
+                    drawable.setBounds(old);
+                    if (nativeIcon == null) iconBitmap.recycle();
                 }
-            });
-            XposedHelpers.findAndHookMethod(instance, "unloadPlugin", new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
-                    try {
-                        if (pluginContext(p.thisObject) == plugin.get())
-                            plugin.clear();
-                    } catch (Throwable ignored) {}
-                }
-            });
-        } catch (Throwable e) { failed("install", e); }
-    }
-
-    private static Context pluginContext(Object instance) {
-        if (ShellCompat.hasMethod(instance.getClass(), "getPluginContext", 0))
-            return (Context) XposedHelpers.callMethod(instance, "getPluginContext");
-        Object data = XposedHelpers.getObjectField(instance, "pluginData");
-        return data == null ? null : (Context) XposedHelpers.getObjectField(data, "context");
-    }
-
-    static Context context() {
-        Context context = plugin.get();
-        if (context == null) throw new IllegalStateException("OEM control plugin not loaded");
-        return context;
-    }
-
-    static Object inflate(String bindingName) {
-        Context context = context();
-        Class<?> binding = XposedHelpers.findClassIfExists("miui.systemui.controlcenter.databinding." + bindingName,
-                context.getClassLoader());
-        if (binding != null)
-            return XposedHelpers.callStaticMethod(binding, "inflate", LayoutInflater.from(context));
-        String layout, rootType;
-        switch (bindingName) {
-            case "QsTileItemViewBinding":
-                layout = "qs_tile_item_view";
-                rootType = "miui.systemui.controlcenter.qs.tileview.QSTileItemView";
-                break;
-            case "ToggleSliderItemViewBinding":
-                layout = "toggle_slider_item_view";
-                rootType = "miui.systemui.controlcenter.widget.ToggleSliderView";
-                break;
-            default: throw new IllegalArgumentException("Unsupported OEM binding " + bindingName);
-        }
-        int id = context.getResources().getIdentifier(layout, "layout", context.getPackageName());
-        if (id == 0) throw new IllegalStateException("Missing OEM layout " + layout);
-        View root = LayoutInflater.from(context).inflate(id, null, false);
-        if (!root.getClass().getName().equals(rootType))
-            throw new IllegalStateException("Unexpected OEM layout root " + root.getClass().getName());
-        return root;
-    }
-
-    static View root(Object binding) {
-        return binding instanceof View ? (View) binding
-                : (View) XposedHelpers.callMethod(binding, "getRoot");
-    }
-
-    static View field(Object object, String name) {
-        if (!(object instanceof View)) return (View) XposedHelpers.getObjectField(object, name);
-        View root = (View) object;
-        Context context = root.getContext();
-        String resource = name.replaceAll("([a-z])([A-Z])", "$1_$2").toLowerCase(java.util.Locale.ROOT);
-        int id = context.getResources().getIdentifier(resource, "id", context.getPackageName());
-        if (id == 0) throw new IllegalStateException("Missing OEM view " + resource);
-        return root.requireViewById(id);
-    }
-
-    static View tile(Context system, String label, Runnable action) {
-        return tile(system, label, action, false);
-    }
-
-    static View tile(Context system, String label, Runnable action, boolean iconOnly) {
-        Context context = context();
-        Object binding = inflate("QsTileItemViewBinding");
-        ViewGroup root = (ViewGroup) root(binding);
-        Class<?> iconType = XposedHelpers.findClass("miui.systemui.controlcenter.qs.tileview.QSTileItemIconView", context.getClassLoader());
-        boolean fourArguments = false;
-        for (java.lang.reflect.Constructor<?> constructor : iconType.getDeclaredConstructors())
-            if (constructor.getParameterCount() == 4) fourArguments = true;
-        View icon = (View) (fourArguments
-                ? XposedHelpers.newInstance(iconType, MiStepNativeIconContext.wrap(context), MiStepNativeIconContext.wrap(system), false, false)
-                : XposedHelpers.newInstance(iconType, MiStepNativeIconContext.wrap(context), MiStepNativeIconContext.wrap(system), false));
-        XposedHelpers.callMethod(root, "init", icon);
-        root.setContentDescription(label);
-        root.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
-        root.setOnClickListener(v -> action.run());
-        root.setOnLongClickListener(null);
-        root.setPadding(0, 0, 0, 0);
-        field(binding, "mark").setVisibility(View.GONE);
-        TextView text = (TextView) field(binding, "tileLabel");
-        text.setVisibility(iconOnly ? View.GONE : View.VISIBLE);
-        text.setAlpha(1f);
-        text.setText(label);
-        configureCaption(system, text);
-        text.setTextColor(HyperOsStyle.textPrimary(system));
-        FrameLayout.LayoutParams tp = new FrameLayout.LayoutParams(-1, dp(system, 14), Gravity.TOP);
-        tp.topMargin = dp(system, 40);
-        text.setLayoutParams(tp);
-        ViewGroup frame = (ViewGroup) field(binding, "iconFrame");
-        FrameLayout.LayoutParams fp = new FrameLayout.LayoutParams(dp(system, 36), dp(system, 36), Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        frame.setLayoutParams(fp);
-        root.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> {
-            if (iconOnly) {
-                ((TileStyle) root.getTag()).fitIconOnly();
-                return;
             }
-            ((TileStyle) root.getTag()).fitCaption(r - l, b - t);
-        });
-        icon.setLayoutParams(new FrameLayout.LayoutParams(-1, -1));
-        icon.setScaleX(1f);
-        icon.setScaleY(1f);
-        icon.setClickable(false);
-        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        root.setTag(new TileStyle(system, label, icon, frame, root, text, iconOnly));
-        ((TileStyle) root.getTag()).apply(root, false);
-        return root;
-    }
-
-    /** Run before the parent's measure, so the first frame uses the fitting bounds. */
-    static void fitTile(View tile, int width, int height) {
-        Object tag = tile.getTag();
-        if (tag instanceof TileStyle && !((TileStyle) tag).iconOnly)
-            ((TileStyle) tag).fitCaption(width, height);
-    }
-
-    private static void configureCaption(Context system, TextView text) {
-        text.setTextSize(DeviceProfile.isTablet(system) ? 12 : 9);
-        text.setSingleLine(true);
-        // Single-line TextViews otherwise measure an unbounded scrolling width,
-        // preventing auto-size from fitting a three-character caption to a narrow tile.
-        text.setHorizontallyScrolling(false);
-        text.setEllipsize(null);
-        text.setIncludeFontPadding(false);
-        text.setLineSpacing(0f, 1f);
-        text.setPadding(0, 0, 0, 0);
-        text.setMinWidth(0); text.setMinimumWidth(0);
-        text.setMinHeight(0); text.setMinimumHeight(0);
-        text.setGravity(Gravity.CENTER);
-        int max = Math.max(2, Math.round(android.util.TypedValue.applyDimension(
-                android.util.TypedValue.COMPLEX_UNIT_SP, DeviceProfile.isTablet(system) ? 12 : 9,
-                system.getResources().getDisplayMetrics())));
-        text.setAutoSizeTextTypeUniformWithConfiguration(1, max, 1,
-                android.util.TypedValue.COMPLEX_UNIT_PX);
-    }
-
-    static void state(View tile, Object state) {
-        if (state == null) return;
-        try {
-            TileStyle style = (TileStyle) tile.getTag();
-            // The system owns its State; keep our caption without changing its shared label.
-            Object own = XposedHelpers.callMethod(state, "copy");
-            XposedHelpers.setObjectField(own, "label", style.label);
-            XposedHelpers.callMethod(tile, "updateState", own, false, false);
-            style.apply(tile, XposedHelpers.getIntField(own, "state") == 2);
-        }
-        catch (Throwable e) { failed("tile state", e); }
-    }
-
-    private static final class TileStyle {
-        final Context system;
-        final String label;
-        final View icon;
-        final View frame;
-        final View root;
-        final TextView caption;
-        final GradientDrawable material;
-        final android.graphics.drawable.RippleDrawable surface;
-        final View codeGlyph;
-        final boolean iconOnly;
-        TileStyle(Context system, String label, View icon, View frame, View root, TextView caption, boolean iconOnly) {
-            this.system = system; this.label = label; this.icon = icon; this.frame = frame;
-            this.root = root;
-            this.caption = caption;
-            this.iconOnly = iconOnly;
-            Object source = XposedHelpers.getObjectField(icon, "disabledBg");
-            material = copyShape(source instanceof Drawable ? (Drawable) source : null, system);
-            GradientDrawable mask = new GradientDrawable();
-            mask.setShape(GradientDrawable.OVAL);
-            mask.setColor(0xffffffff);
-            surface = new android.graphics.drawable.RippleDrawable(
-                    android.content.res.ColorStateList.valueOf(0x33ffffff), material, mask);
-            frame.setDuplicateParentStateEnabled(true);
-            // These two MiStep actions have no matching stock QS artwork.
-            codeGlyph = "付款码".equals(label) || "乘车码".equals(label)
-                    ? new MiStepCodeIcon.GlyphView(system, "乘车码".equals(label)) : null;
-            if (codeGlyph != null) ((ViewGroup) root).addView(codeGlyph,
-                    new FrameLayout.LayoutParams(dp(system, 36), dp(system, 36),
-                            Gravity.TOP | Gravity.CENTER_HORIZONTAL));
-        }
-        void apply(View root, boolean active) {
-            if (iconOnly) fitIconOnly();
-            else if (root.getWidth() > 0 && root.getHeight() > 0)
-                fitCaption(root.getWidth(), root.getHeight());
-            // Native blend tokens need the OEM panel blur provider. Our window supplies a
-            // standalone material behind the unchanged OEM view.
-            material.setColor(HyperOsStyle.nativeGlyphFill(system, active));
-            ViewGroup.LayoutParams frameSize = frame.getLayoutParams();
-            material.setCornerRadius(Math.max(0, Math.min(frameSize.width, frameSize.height)) / 2f);
-            frame.setBackground(surface);
-            root.setBackground(null);
-            root.setElevation(0);
-            if (codeGlyph != null) {
-                // Only the action glyph is drawn: the unrelated stock fallback stays hidden.
-                icon.setVisibility(View.INVISIBLE);
-                codeGlyph.setVisibility(View.VISIBLE);
-                codeGlyph.bringToFront();
-                caption.setTextColor(HyperOsStyle.textPrimary(system));
-                return;
-            }
-            // Exactly one icon view; its State resolves the original OEM resources.
-            icon.setVisibility(View.VISIBLE);
-            ImageView image = (ImageView) XposedHelpers.callMethod(icon, "getIcon");
-            // The OEM child otherwise measures at its original full-size tile dimensions.
-            // Fit the entire compound drawable inside our independent circular icon frame.
-            ViewGroup.LayoutParams imageLp = image.getLayoutParams();
-            imageLp.width = imageLp.height = ViewGroup.LayoutParams.MATCH_PARENT;
-            if (imageLp instanceof LinearLayout.LayoutParams)
-                ((LinearLayout.LayoutParams) imageLp).gravity = Gravity.CENTER;
-            else if (imageLp instanceof FrameLayout.LayoutParams)
-                ((FrameLayout.LayoutParams) imageLp).gravity = Gravity.CENTER;
-            image.setLayoutParams(imageLp);
-            image.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            image.setPadding(0, 0, 0, 0);
-            // System action vectors have no padded tile canvas, unlike the QS AVDs.
-            float glyphScale = "VPN".equals(label) || "扫一扫".equals(label) ? .55f : 1f;
-            image.setScaleX(glyphScale);
-            image.setScaleY(glyphScale);
-            // The OEM drawable includes blend/background layers: tinting the entire
-            // ImageView makes those transparent layers opaque circles.
-            image.setImageTintList(null);
-            settleIcon(image.getDrawable());
-            caption.setTextColor("扫一扫".equals(label) || "付款码".equals(label)
-                    || "乘车码".equals(label) ? HyperOsStyle.textPrimary(system) : 0xffffffff);
+            applyState();
+            invalidate();
         }
 
-        void fitCaption(int width, int height) {
-            Paint metrics = new Paint(caption.getPaint());
-            metrics.setTextSize(android.util.TypedValue.applyDimension(
-                    android.util.TypedValue.COMPLEX_UNIT_SP, DeviceProfile.isTablet(system) ? 12 : 9,
-                    system.getResources().getDisplayMetrics()));
-            Paint.FontMetrics font = metrics.getFontMetrics();
-            int lineHeight = Math.max(dp(system, 14), (int) Math.ceil(font.bottom - font.top));
-            ControlCenterTileGeometry g = new ControlCenterTileGeometry(
-                    width, height, dp(system, 36), lineHeight, dp(system, 4));
-            fitIconFrame(frame, g.iconSize, g.iconTop);
-            if (codeGlyph != null) fitIconFrame(codeGlyph, g.iconSize, g.iconTop);
-            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) caption.getLayoutParams();
-            if (lp.width != -1 || lp.height != g.captionHeight || lp.topMargin != g.captionTop
-                    || lp.gravity != Gravity.TOP || lp.leftMargin != 0 || lp.rightMargin != 0 || lp.bottomMargin != 0) {
-                lp.width = -1; lp.height = g.captionHeight; lp.topMargin = g.captionTop;
-                lp.leftMargin = lp.rightMargin = lp.bottomMargin = 0;
-                lp.gravity = Gravity.TOP;
-                caption.setLayoutParams(lp);
-            }
-            material.setCornerRadius(g.iconSize / 2f);
-        }
-
-        private void fitIconFrame(View view, int size, int top) {
-            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) view.getLayoutParams();
-            int gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-            if (lp.width != size || lp.height != size || lp.topMargin != top || lp.gravity != gravity
-                    || lp.leftMargin != 0 || lp.rightMargin != 0 || lp.bottomMargin != 0) {
-                lp.width = lp.height = size; lp.topMargin = top; lp.gravity = gravity;
-                lp.leftMargin = lp.rightMargin = lp.bottomMargin = 0;
-                view.setLayoutParams(lp);
-            }
-        }
-
-        void fitIconOnly() {
-            caption.setVisibility(View.GONE);
-            int size = Math.max(1, Math.min(root.getWidth(), root.getHeight()));
-            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) frame.getLayoutParams();
-            if (lp.width != size || lp.height != size || lp.gravity != Gravity.CENTER || lp.topMargin != 0) {
-                lp.width = lp.height = size;
-                lp.gravity = Gravity.CENTER;
-                lp.topMargin = lp.bottomMargin = lp.leftMargin = lp.rightMargin = 0;
-                frame.setLayoutParams(lp);
-            }
-            material.setCornerRadius(size / 2f);
-            if (codeGlyph != null) codeGlyph.setLayoutParams(new FrameLayout.LayoutParams(
-                    dp(system, 36), dp(system, 36), Gravity.CENTER));
-        }
-    }
-
-    private static void settleIcon(Drawable drawable) {
-        if (drawable instanceof AnimatedVectorDrawable) {
-            // Our independent tile has no OEM panel animator. AVD.stop ends its
-            // animator, so the native complete symbol replaces the collapsed start frame.
-            AnimatedVectorDrawable vector = (AnimatedVectorDrawable) drawable;
-            vector.start(); vector.stop();
-        } else if (drawable instanceof LayerDrawable) {
-            LayerDrawable layers = (LayerDrawable) drawable;
-            for (int i = 0; i < layers.getNumberOfLayers(); i++) settleIcon(layers.getDrawable(i));
-        } else if (drawable instanceof DrawableWrapper) {
-            settleIcon(((DrawableWrapper) drawable).getDrawable());
-        } else if (drawable != null && drawable.getCurrent() != drawable) {
-            settleIcon(drawable.getCurrent());
-        }
-    }
-
-    private static GradientDrawable copyShape(Drawable original, Context context) {
-        Drawable copy = original != null && original.getConstantState() != null
-                ? original.getConstantState().newDrawable().mutate() : null;
-        if (copy instanceof GradientDrawable) return (GradientDrawable) copy;
-        GradientDrawable shape = new GradientDrawable();
-        shape.setCornerRadius(dp(context, 20));
-        return shape;
-    }
-
-    static Object simpleState(Context system, String label, boolean active, String... icons) {
-        ClassLoader loader = system.getClassLoader();
-        Object state = XposedHelpers.newInstance(XposedHelpers.findClass("com.android.systemui.plugins.qs.QSTile$BooleanState", loader));
-        XposedHelpers.setIntField(state, "state", active ? 2 : 1);
-        XposedHelpers.setBooleanField(state, "value", active);
-        XposedHelpers.setObjectField(state, "label", label);
-        XposedHelpers.setObjectField(state, "contentDescription", label);
-        XposedHelpers.setObjectField(state, "expandedAccessibilityClassName", "android.widget.Button");
-        for (String icon : icons) {
-            int id = system.getResources().getIdentifier(icon, "drawable", "com.android.systemui");
-            if (id != 0) {
-                Object resource = XposedHelpers.callStaticMethod(XposedHelpers.findClass(
-                        "com.android.systemui.qs.tileimpl.QSTileImpl$ResourceIcon", loader), "get", id);
-                XposedHelpers.setObjectField(state, "icon", resource);
-                break;
-            }
-        }
-        return state;
-    }
-
-    static final class Slider {
-        final ViewGroup root;
-        final SeekBar slider;
-        final View progress, background;
-        final TextView text;
-        final ImageView icon;
-        final Context system;
-        final boolean isVolume;
-        final Drawable fill;
-        final Drawable normalIcon, mutedIcon;
-        private Boolean muted;
-        Slider(Context system, String title) {
-            this.system = system;
-            isVolume = "音量".equals(title);
-            Object binding = inflate("ToggleSliderItemViewBinding");
-            root = (ViewGroup) root(binding);
-            slider = (SeekBar) field(binding, "slider");
-            progress = field(binding, "progress");
-            background = field(binding, "progressBg");
-            GradientDrawable base = copyShape(background.getBackground(), system);
-            base.setColor(HyperOsStyle.controlFill(system, false));
-            base.setCornerRadius(cornerRadius(system));
-            background.setBackground(base);
-            // Draw the changing filled rectangle itself. Clipping a full-height
-            // background leaves a straight edge on OEM progress implementations.
-            fill = new Drawable() {
-                final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-                final RectF rect = new RectF();
-                { paint.setColor(0xfff5f7fa); }
-                @Override public void draw(Canvas canvas) {
-                    float fraction = Math.max(0f, Math.min(1f,
-                            slider.getProgress() / (float) Math.max(1, slider.getMax())));
-                    if (fraction <= 0f) return;
-                    rect.set(getBounds());
-                    rect.top = rect.bottom - rect.height() * fraction;
-                    float radius = ControlCenterGeometry.progressCapRadius(
-                            rect.width(), rect.height(), cornerRadius(system));
-                    canvas.drawRoundRect(rect, radius, radius, paint);
-                }
-                @Override public void setAlpha(int alpha) { paint.setAlpha(alpha); invalidateSelf(); }
-                @Override public void setColorFilter(ColorFilter filter) { paint.setColorFilter(filter); invalidateSelf(); }
-                @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+        private static int symbol(int action) {
+            return switch (action) {
+                case WorkspaceOptions.WIFI -> MiStepControlsIcon.WIFI;
+                case WorkspaceOptions.MOBILE_DATA -> MiStepControlsIcon.DATA;
+                case WorkspaceOptions.BLUETOOTH -> MiStepControlsIcon.BLUETOOTH;
+                case WorkspaceOptions.VPN -> MiStepControlsIcon.VPN;
+                case WorkspaceOptions.DND -> MiStepControlsIcon.DND;
+                case WorkspaceOptions.ROTATION_LOCK -> MiStepControlsIcon.ROTATION_LOCK;
+                case WorkspaceOptions.PAYMENT -> MiStepControlsIcon.PAYMENT;
+                case WorkspaceOptions.SCANNER -> MiStepControlsIcon.SCAN;
+                case WorkspaceOptions.TRANSIT -> MiStepControlsIcon.TRANSIT;
+                case WorkspaceOptions.CLIPBOARD -> MiStepIconButton.CLIPBOARD;
+                case WorkspaceOptions.TORCH -> MiStepIconButton.TORCH;
+                case WorkspaceOptions.SCREENSHOT -> MiStepIconButton.SCREENSHOT;
+                case WorkspaceOptions.SCREEN_RECORD -> MiStepIconButton.RECORD;
+                default -> MiStepIconButton.ADD;
             };
-            progress.setBackground(fill);
-            text = (TextView) field(binding, "topText");
-            text.setVisibility(View.VISIBLE);
-            text.setText(title);
-            configureCaption(system, text);
-            text.setTextColor(HyperOsStyle.textSecondary(system));
-            text.setLayoutParams(new FrameLayout.LayoutParams(-1, dp(system, 24), Gravity.TOP));
-            text.setPadding(0, dp(system, 8), 0, 0);
-            root.setContentDescription(title);
-            root.setClipToOutline(true);
-            root.setOutlineProvider(new ViewOutlineProvider() {
-                @Override public void getOutline(View view, Outline outline) {
-                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), cornerRadius(system));
-                }
+        }
+
+        @Override public CharSequence getAccessibilityClassName() { return Button.class.getName(); }
+
+        void setControlState(int state) {
+            if (this.state == state) return;
+            this.state = state;
+            applyState();
+            invalidate();
+        }
+
+        @Override protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            material.attach();
+        }
+
+        @Override protected void onSizeChanged(int w, int h, int oldWidth, int oldHeight) {
+            super.onSizeChanged(w, h, oldWidth, oldHeight);
+            // 10 颗按键统一 13dp 圆角，小尺寸时按控件自身收敛。
+            material.setRadiusPx(Math.min(HyperOsStyle.dp(getContext(),
+                    ControlCenterGeometry.KEY_RADIUS_DP), Math.min(w, h) * .36f));
+        }
+
+        @Override protected void onConfigurationChanged(android.content.res.Configuration config) {
+            super.onConfigurationChanged(config);
+            applyState();
+            invalidate();
+        }
+
+        /** 三层色阶：开启彩玻 > 三码晶透亮白 > 关闭/添加清透水玻。 */
+        private void applyState() {
+            Context context = getContext();
+            MiStepControlSurface.Tone tone = state == 2 ? MiStepControlSurface.Tone.ACTIVE
+                    : code ? MiStepControlSurface.Tone.CODE
+                    : MiStepControlSurface.Tone.INACTIVE;
+            material.setTone(tone);
+            material.setAccent(code ? ControlCenterPalette.code(action)
+                    : ControlCenterPalette.accent(action));
+            ((RippleDrawable) getBackground()).setColor(ColorStateList.valueOf(
+                    HyperOsStyle.dark(context) ? 0x28ffffff : 0x161b2635));
+            if (toggle || nativeTile && state == 0) setStateDescription(switch (state) {
+                case 0 -> "暂不可用";
+                case 2 -> "已开启";
+                default -> "已关闭";
             });
-            slider.setContentDescription(title);
-            View inner = field(binding, "toggleSliderInner");
-            inner.setClipToOutline(true);
-            inner.setOutlineProvider(new ViewOutlineProvider() {
-                @Override public void getOutline(View view, Outline outline) {
-                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), cornerRadius(system));
+            else setStateDescription(null);
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float size = ControlCenterTileGeometry.iconSize(getWidth(), getHeight(),
+                    dp(getContext(), ICON_DP));
+            boolean darkBackground = ControlCenterPalette.darkBackground(getContext());
+            int color = state == 2 ? ON_INK
+                    : code ? ControlCenterPalette.code(action, darkBackground)
+                    : ControlCenterPalette.surfaceInk(getContext());
+            if (state == 0) color = (color & 0x00ffffff) | 0x99000000;
+            if (nativeIcon != null && !nativeInk.isEmpty()) {
+                float scale = size / Math.max(nativeInk.width(), nativeInk.height());
+                float left = CapsuleContent.center(getWidth() * .5f,
+                        nativeInk.left * scale, nativeInk.right * scale);
+                float top = CapsuleContent.center(getHeight() * .5f,
+                        nativeInk.top * scale, nativeInk.bottom * scale);
+                nativeBounds.set(left, top, left + 64 * scale, top + 64 * scale);
+                nativePaint.setColorFilter(new android.graphics.PorterDuffColorFilter(color,
+                        android.graphics.PorterDuff.Mode.SRC_IN));
+                canvas.drawBitmap(nativeIcon, null, nativeBounds, nativePaint);
+            } else icon.drawCentered(canvas, getWidth(), getHeight(), size, color, false);
+            if (!code) return;
+            // 右下微圆点：提示这一格还有二级菜单。
+            dot.setColor(ControlCenterPalette.code(action,
+                    ControlCenterPalette.darkBackground(getContext())));
+            dot.setAlpha(state == 0 ? 0x88 : 0xdd);
+            canvas.drawCircle(getWidth() - dp(getContext(), 7f), getHeight() - dp(getContext(), 7f),
+                    dp(getContext(), 1.6f), dot);
+        }
+    }
+
+    /** 竖向液柱滑杆：整颗胶囊就是进度轴，上下拖动调节。 */
+    static final class Slider {
+        interface Watcher {
+            void onProgress(int value, boolean fromUser);
+            void onStart();
+            void onStop();
+        }
+
+        final Pill root;
+        final Range slider;
+        private final MiStepControlSurface material;
+        private final MiStepControlsIcon normal, muted;
+        private final boolean volume;
+        private final int liquidColor;
+        private final RectF face = new RectF();
+        private final Path clip = new Path();
+        private final Paint liquid = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Rect percentInk = new Rect();
+        private final Rect percentEnvelope = new Rect();
+        private String percentLabel;
+        private Watcher watcher;
+
+        Slider(Context context, String title, MiStepControlSurface.Backdrop backdrop) {
+            volume = "音量".equals(title);
+            liquidColor = ControlCenterPalette.liquid(volume);
+            root = new Pill(context, title);
+            material = new MiStepControlSurface(root, backdrop);
+            material.setGlassButton(true);
+            material.setRadiusPx(dp(context, ControlCenterGeometry.SLIDER_RADIUS_DP));
+            root.material = material;
+            normal = new MiStepControlsIcon(volume ? MiStepControlsIcon.VOLUME : MiStepControlsIcon.BRIGHTNESS);
+            muted = volume ? new MiStepControlsIcon(MiStepControlsIcon.MUTE) : null;
+            ink.setTypeface(Typeface.create(Typeface.MONOSPACE, 600, false));
+            slider = new Range();
+            slider.setMax(1);
+            refreshAppearance();
+            showValue();
+        }
+
+        void setWatcher(Watcher next) { watcher = next; }
+
+        void refreshAppearance() {
+            material.setTone(MiStepControlSurface.Tone.NEUTRAL);
+            root.invalidate();
+        }
+
+        /** 百分比只在拖动时浮显，但无障碍描述始终是当前值。 */
+        void showValue() {
+            percentLabel = Math.round(ControlCenterSliderGeometry.percent(slider.getProgress(), slider.getMax())) + "%";
+            root.setContentDescription(root.title + "，" + percentLabel);
+            root.invalidate();
+        }
+
+        /** 可见玻璃面内属于滑杆；透明圆角留给切页手势。 */
+        boolean owns(float x, float y) {
+            if (root.getVisibility() != View.VISIBLE) return false;
+            return ControlCenterSliderGeometry.ownsInset(root.getLeft(), root.getTop(),
+                    root.getRight(), root.getBottom(), root.visibleInset(), root.visibleRadius(), x, y);
+        }
+
+        private void emit(int value, boolean fromUser) {
+            if (watcher != null) watcher.onProgress(value, fromUser);
+        }
+
+        /** 进度轴本身：最大值/当前值/无障碍范围都在这里，绘制与手势共用。 */
+        final class Range {
+            private int max = 1, progress;
+
+            int getMax() { return max; }
+
+            void setMax(int value) {
+                max = Math.max(1, value);
+                progress = Math.min(progress, max);
+                showValue();
+            }
+
+            int getProgress() { return progress; }
+
+            void setProgress(int value) { setProgress(value, false); }
+
+            void setProgress(int value, boolean fromUser) {
+                int next = Math.max(0, Math.min(max, value));
+                boolean changed = next != progress;
+                progress = next;
+                if (changed || fromUser) {
+                    showValue();
+                    emit(next, fromUser);
                 }
-            });
-            progress.setClipToOutline(false);
-            configureSliderDrag(slider, root);
-            icon = (ImageView) field(binding, "icon");
-            FrameLayout.LayoutParams iconLp = new FrameLayout.LayoutParams(dp(system, 22), dp(system, 22), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-            iconLp.bottomMargin = dp(system, 12);
-            icon.setLayoutParams(iconLp);
-            icon.setVisibility(View.VISIBLE);
-            icon.setAlpha(1f);
-            icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            Context plugin = context();
-            normalIcon = MiStepNativeIconContext.drawable(plugin,
-                    isVolume ? "ic_volume_slider_media_enabled" : "ic_brightness_slider",
-                    isVolume ? "ic_volume_slider_animate_icon" : "ic_brightness_slider_animate_icon");
-            mutedIcon = isVolume ? MiStepNativeIconContext.drawable(plugin,
-                    "ic_volume_slider_media_disabled", "ic_miui_volume_media_mute") : null;
-            updateIcon(false);
-            icon.setImageTintList(android.content.res.ColorStateList.valueOf(0xff242930));
-            // OEM sliders rotate 270 degrees and swap physical width/height (holder.updateSize).
-            root.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> {
-                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) slider.getLayoutParams();
-                int width = Math.max(1, r-l), height = Math.max(1, b-t);
-                if (lp.width != height || lp.height != width) {
-                    lp.width = height; lp.height = width; lp.gravity = Gravity.CENTER;
-                    slider.setLayoutParams(lp);
+            }
+        }
+
+        /** 液柱、图标与百分比都画在这块玻璃上。 */
+        final class Pill extends View {
+            private final String title;
+            private MiStepControlSurface material;
+            private boolean dragging;
+            private int activePointer = -1;
+            private float downY;
+            private int dragStartProgress;
+
+            Pill(Context context, String title) {
+                super(context);
+                this.title = title;
+                setWillNotDraw(false);
+                setClickable(true);
+                setFocusable(true);
+                setContentDescription(title);
+            }
+
+            float visibleInset() { return material == null ? 0f : material.visibleInset(); }
+
+            float visibleRadius() { return material == null ? 0f : material.visibleRadius(); }
+
+            @Override protected void onAttachedToWindow() {
+                super.onAttachedToWindow();
+                if (material != null) material.attach();
+            }
+
+            @Override public boolean onTouchEvent(MotionEvent event) {
+                int action = event.getActionMasked();
+                switch (action) {
+                    case MotionEvent.ACTION_DOWN:
+                        // 事件坐标是控件自身坐标系，命中判定必须用同一套坐标。
+                        if (!ControlCenterSliderGeometry.ownsInset(0f, 0f, getWidth(), getHeight(),
+                                visibleInset(), visibleRadius(), event.getX(), event.getY())) return false;
+                        activePointer = event.getPointerId(0);
+                        downY = event.getY();
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        if (activePointer == -1) return true;
+                        int pointerIndex = event.findPointerIndex(activePointer);
+                        if (pointerIndex < 0) finishTouch();
+                        else moveTo(event.getY(pointerIndex));
+                        return true;
+                    case MotionEvent.ACTION_POINTER_UP:
+                    case MotionEvent.ACTION_UP:
+                        if (event.getPointerId(event.getActionIndex()) == activePointer) {
+                            if (dragging && (event.getFlags() & MotionEvent.FLAG_CANCELED) == 0)
+                                moveTo(event.getY(event.getActionIndex()));
+                            finishTouch();
+                        } else if (action == MotionEvent.ACTION_UP) {
+                            finishTouch();
+                        }
+                        return true;
+                    case MotionEvent.ACTION_CANCEL:
+                        finishTouch();
+                        return true;
+                    default:
+                        return true;
                 }
-                base.setCornerRadius(cornerRadius(system));
-                root.invalidateOutline(); inner.invalidateOutline(); updateProgressShape();
-            });
-        }
-        void value(int value, String label) {
-            slider.setProgress(value);
-            updateProgressShape();
-            text.setText(label);
-            if (isVolume) updateIcon(value == 0);
-        }
-        private void updateIcon(boolean silent) {
-            if (muted != null && muted == silent) return;
-            muted = silent;
-            Drawable drawable = silent && mutedIcon != null ? mutedIcon : normalIcon;
-            if (drawable != null) { icon.setImageDrawable(drawable); settleIcon(drawable); }
-        }
-        void updateProgressShape() { fill.invalidateSelf(); progress.invalidate(); }
-        void release() {
-            slider.setOnSeekBarChangeListener(null);
-            try { releaseSliderDrag(slider); }
-            catch (Throwable ignored) {}
+            }
+
+            private void moveTo(float y) {
+                float delta = downY - y;
+                if (!dragging) {
+                    if (delta == 0f) return;
+                    dragStartProgress = slider.getProgress();
+                    dragging = true;
+                    if (watcher != null) watcher.onStart();
+                    invalidate();
+                }
+                int next = ControlCenterSliderGeometry.progressAfterDrag(dragStartProgress, delta,
+                        getHeight() - 2f * visibleInset(), slider.getMax());
+                if (next != slider.getProgress()) slider.setProgress(next, true);
+            }
+
+            private void finishTouch() {
+                activePointer = -1;
+                if (!dragging) return;
+                dragging = false;
+                if (watcher != null) watcher.onStop();
+                invalidate();
+            }
+
+            @Override public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(info);
+                info.setClassName(android.widget.SeekBar.class.getName());
+                info.setRangeInfo(AccessibilityNodeInfo.RangeInfo.obtain(
+                        AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_FLOAT, 0f, 100f,
+                        ControlCenterSliderGeometry.percent(slider.getProgress(), slider.getMax())));
+                info.setClickable(false);
+                info.removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);
+                if (!isEnabled()) return;
+                info.setScrollable(true);
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS);
+                if (slider.getProgress() < slider.getMax())
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD);
+                if (slider.getProgress() > 0)
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD);
+            }
+
+            @Override public boolean performAccessibilityAction(int action, android.os.Bundle args) {
+                boolean forward = action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD;
+                boolean backward = action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
+                boolean set = action == AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.getId();
+                if (forward || backward || set) {
+                    if (!isEnabled() || dragging) return false;
+                    int current = slider.getProgress(), max = slider.getMax();
+                    int next;
+                    if (set) {
+                        float percent = args == null ? Float.NaN : args.getFloat(
+                                AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, Float.NaN);
+                        if (!Float.isFinite(percent) || percent < 0f || percent > 100f) return false;
+                        next = ControlCenterSliderGeometry.progressAtPercent(percent, max);
+                    } else {
+                        next = ControlCenterSliderGeometry.progressAfterStep(current, max, forward);
+                    }
+                    if (next == current) return false;
+                    slider.setProgress(next, true);
+                    return true;
+                }
+                return super.performAccessibilityAction(action, args);
+            }
+
+            @Override protected void onDraw(Canvas canvas) {
+                super.onDraw(canvas);
+                if (material == null || getWidth() <= 0 || getHeight() <= 0) return;
+                material.setBounds(0, 0, getWidth(), getHeight());
+                material.visibleFace(face);
+                if (face.isEmpty()) return;
+                int save = canvas.save();
+                float scale = ControlCenterSliderGeometry.pressedScale(dragging);
+                if (scale != 1f) canvas.scale(scale, scale, getWidth() / 2f, getHeight() / 2f);
+                material.draw(canvas);
+                float top = ControlCenterSliderGeometry.liquidTop(face.top, face.height(),
+                        slider.getProgress(), slider.getMax());
+                drawLiquid(canvas, top);
+                drawIcon(canvas, top);
+                drawPercent(canvas, top);
+                canvas.restoreToCount(save);
+            }
+
+            /** The open liquid level has a subtle highlight only below full. */
+            private void drawLiquid(Canvas canvas, float top) {
+                if (top >= face.bottom - .5f) return;
+                clip.reset();
+                clip.addRoundRect(face, material.visibleRadius(), material.visibleRadius(), Path.Direction.CW);
+                int save = canvas.save();
+                canvas.clipPath(clip);
+                liquid.setShader(null);
+                liquid.setColor(liquidColor);
+                liquid.setAlpha(0xe8);
+                canvas.drawRect(face.left, top, face.right, face.bottom, liquid);
+                if (top > face.top + .5f) {
+                    liquid.setColor(0x66ffffff);
+                    canvas.drawRect(face.left, top, face.right, top + 1f, liquid);
+                }
+                canvas.restoreToCount(save);
+            }
+
+            /** 底部居中的太阳/喇叭图标：液面高过它时反白。 */
+            private void drawIcon(Canvas canvas, float top) {
+                MiStepControlsIcon glyph = volume && slider.getProgress() == 0 && muted != null ? muted : normal;
+                float size = Math.min(dp(getContext(), 17f), Math.min(face.width(), face.height()) * .72f);
+                float endInset = CapsuleContent.inset(face.height(), face.width(), material.visibleRadius(),
+                        dp(getContext(), 3f), glyph.inkWidth(size) * .5f);
+                float centerY = CapsuleContent.fitCenter(face.bottom - dp(getContext(), 13f),
+                        face.centerY(), face.bottom - endInset, glyph.inkHeight(size) * .5f);
+                int color = ControlCenterSliderGeometry.inkAt(top, centerY, 0xffffffff,
+                        ControlCenterPalette.surfaceInk(getContext()));
+                glyph.drawAt(canvas, face.centerX(), centerY, size, color, false);
+            }
+
+            /** 顶部浮显百分比：拖动才出现，底色随液面反色。 */
+            private void drawPercent(Canvas canvas, float top) {
+                if (!dragging) return;
+                ink.setTextSize(dp(getContext(), 11f));
+                ink.setTextAlign(Paint.Align.LEFT);
+                ink.getTextBounds("100%", 0, 4, percentEnvelope);
+                float maxWidth = Math.max(0f, face.width() - 2f * dp(getContext(), 2f));
+                if (maxWidth <= 0f || percentEnvelope.isEmpty()) return;
+                if (percentEnvelope.width() > maxWidth) {
+                    ink.setTextSize(ink.getTextSize() * maxWidth / percentEnvelope.width());
+                    ink.getTextBounds("100%", 0, 4, percentEnvelope);
+                }
+                float endInset = CapsuleContent.inset(face.height(), face.width(), material.visibleRadius(),
+                        dp(getContext(), 2f), percentEnvelope.width() * .5f);
+                float centerY = CapsuleContent.fitCenter(face.top + dp(getContext(), 15f),
+                        face.top + endInset, face.centerY(), percentEnvelope.height() * .5f);
+                ink.setColor(ControlCenterSliderGeometry.inkAt(top, centerY, 0xffffffff,
+                        HyperOsStyle.textPrimary(getContext())));
+                CapsuleLabel.drawInk(canvas, percentLabel, face.centerX(), centerY, ink, percentInk);
+            }
         }
     }
 
-    private static void configureSliderDrag(View slider, View root) {
-        if (ShellCompat.hasMethod(slider.getClass(), "setDragView", 1))
-            XposedHelpers.callMethod(slider, "setDragView", root);
-        else XposedHelpers.callMethod(XposedHelpers.callMethod(slider, "getDragAnim"), "setDragView", root);
+    /** 媒体卡片等其它表面沿用的圆角（22dp）。 */
+    static int cornerRadius(Context context) {
+        return dp(context, ControlCenterGeometry.ISLAND_RADIUS_DP);
     }
 
-    private static void releaseSliderDrag(View slider) {
-        if (ShellCompat.hasMethod(slider.getClass(), "resetTouchAnimNow", 0))
-            XposedHelpers.callMethod(slider, "resetTouchAnimNow");
-        else XposedHelpers.callMethod(XposedHelpers.callMethod(slider, "getDragAnim"), "cleanAnim");
+    static synchronized void failed(String label, Throwable error) {
+        if (failures <= 0) return;
+        failures--;
+        XposedBridge.log("[Mi Step] OS4 controls " + label + ": " + error);
     }
 
-    static int cornerRadius(Context context) { return dp(context, 22); }
-
-    static void failed(String label, Throwable error) {
-        if (failures-- > 0) XposedBridge.log("[Mi Step] OS4 controls " + label + ": " + error);
+    private static int dp(Context context, float value) {
+        return Math.round(value * context.getResources().getDisplayMetrics().density);
     }
-    private static int dp(Context context, float value) { return Math.round(value * context.getResources().getDisplayMetrics().density); }
 }

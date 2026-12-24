@@ -168,6 +168,15 @@ final class MiStepLiveTaskPair {
         }
     }
 
+    void releaseUnsubmittedLease() {
+        synchronized (lock) {
+            // 未提交角色切换时，仅撤掉本次临时监听，保留原任务和归属。
+            if (temporaryFirstOwner != null
+                    && XposedHelpers.callMethod(listeners(), "get", firstId) == temporaryFirstOwner)
+                ShellCompat.call(organizer, "removeListener", temporaryFirstOwner);
+        }
+    }
+
     Object windowTransaction(Object[] otherSideTokens) throws Exception {
         Object wct = Class.forName("android.window.WindowContainerTransaction").getDeclaredConstructor().newInstance();
         set(wct, "setWindowingMode", secondToken, 0);
@@ -182,9 +191,7 @@ final class MiStepLiveTaskPair {
         set(wct, "setHidden", secondToken, false);
         set(wct, "setTaskTrimmableFromRecents", secondToken, true);
         set(wct, "reorder", secondToken, true);
-        Object caption = XposedHelpers.getObjectField(controller, "mCaptionInsetsOwner");
-        if (caption != null) XposedHelpers.callMethod(wct, "removeInsetsSource", secondToken,
-                caption, 0, android.view.WindowInsets.Type.captionBar());
+        ShellCompat.removeTaskViewCaptionInsets(wct, secondToken, controller, android.view.WindowInsets.Type.captionBar());
         set(wct, "setWindowingMode", firstToken, 6);
         set(wct, "setBounds", firstToken, new Rect(logical));
         set(wct, "setForceTranslucent", firstToken, true);
@@ -242,12 +249,14 @@ final class MiStepLiveTaskPair {
         set(wct, "setInterceptBackPressedOnTaskRoot", secondToken, true);
         set(wct, "setTaskTrimmableFromRecents", secondToken, false);
         set(wct, "reorder", secondToken, true);
-        Object caption = XposedHelpers.getObjectField(controller, "mCaptionInsetsOwner");
-        Object captionFrame = XposedHelpers.getObjectField(controller, "mCaptionInsets");
-        if (caption != null && captionFrame instanceof Rect)
-            XposedHelpers.callMethod(wct, "addInsetsSource", secondToken, caption, 0,
-                    android.view.WindowInsets.Type.captionBar(),
-                    android.graphics.Insets.of(0, ((Rect) captionFrame).height(), 0, 0), null, 20);
+        Object caption = ShellCompat.captionInsetsOwner(controller);
+        if (caption != null) {
+            Object captionFrame = XposedHelpers.getObjectField(controller, "mCaptionInsets");
+            if (captionFrame instanceof Rect)
+                XposedHelpers.callMethod(wct, "addInsetsSource", secondToken, caption, 0,
+                        android.view.WindowInsets.Type.captionBar(),
+                        android.graphics.Insets.of(0, ((Rect) captionFrame).height(), 0, 0), null, 20);
+        }
         retainSideRoots(wct, otherSideTokens);
         return wct;
     }
@@ -281,7 +290,7 @@ final class MiStepLiveTaskPair {
                 try {
                     if (owner(a) != controller) throw new IllegalStateException("rollback A owner changed");
                     ShellCompat.call(organizer, "removeListener", controller);
-                    XposedHelpers.callMethod(controller, "onTaskVanished", a);
+                    ShellCompat.retireTaskViewForHandoff(controller, a);
                 } finally {
                     ShellCompat.call(taskViews, "registerTaskView", controller);
                     repositoryRegistered = true;
@@ -394,7 +403,7 @@ final class MiStepLiveTaskPair {
                         finally { detachedSecond = owner(b) != controller; }
                     }
                     // Native removeListener never retires the old copied task handle.
-                    try { XposedHelpers.callMethod(controller, "onTaskVanished", b); }
+                    try { ShellCompat.retireTaskViewForHandoff(controller, b); }
                     finally { retiredSecond = !secondToken.equals(XposedHelpers.getObjectField(controller, "mTaskToken")); }
                 } finally {
                     // Even partially failed native retirement must not strand the repository entry.

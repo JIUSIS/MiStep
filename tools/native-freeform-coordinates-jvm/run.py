@@ -41,6 +41,9 @@ public class XposedHelpers {
  public static void findAndHookMethod(Class<?> c,String n,Object... a){XposedBridge.hooks.put(n,(XC_MethodHook)a[a.length-1]);}
  public static Object callMethod(Object o,String n){try{return o.getClass().getMethod(n).invoke(o);}catch(Exception e){throw new RuntimeException(e);}}
 }''',
+'com/jiusis/mistep/ShellCompat.java': '''package com.jiusis.mistep;
+final class ShellCompat {static Class<?> findPreferredClass(ClassLoader c,String first,String second){return Object.class;}}
+''',
 'com/jiusis/mistep/NativeFreeformCoordinatesTest.java': '''package com.jiusis.mistep;
 import android.view.MotionEvent;
 import de.robv.android.xposed.*;
@@ -83,7 +86,7 @@ with tempfile.TemporaryDirectory(prefix='mistep-native-coordinates-') as folder:
         file.write_text(content, encoding='utf-8')
         files.append(str(file))
     files += [str(root / 'module/src/main/java/com/jiusis/mistep' / (name + '.java'))
-              for name in ('NativeFreeformPolicy', 'NativeFreeformCoordinates')]
+              for name in ('NativeFreeformPolicy', 'NativeFreeformCoordinates', 'HomePackages')]
     files.append(str(root / 'tests/NativeFreeformPolicyTest.java'))
     subprocess.run([str(jdk / 'javac.exe'), '-encoding', 'UTF-8', '--release', '17', '-d', str(work), *files], check=True)
     for name in ('NativeFreeformPolicyTest', 'NativeFreeformCoordinatesTest'):

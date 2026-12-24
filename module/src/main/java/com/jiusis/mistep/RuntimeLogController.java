@@ -1,222 +1,272 @@
 package com.jiusis.mistep;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.DocumentsContract;
+import android.util.Log;
 import android.widget.Toast;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.text.SimpleDateFormat;
-import java.util.Arrays;
-import java.util.Comparator;
+import java.nio.file.StandardCopyOption;
 import java.util.Date;
-import java.util.Locale;
-import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** Keeps collection and file writes off the UI thread; exports only through a chosen document URI. */
+/** One app-private staged archive, shared by all instances of the settings page. */
 final class RuntimeLogController {
     static final int EXPORT_REQUEST = 7310;
+    static final String ROOT_HINT = "未获得 Root 权限，请在 KernelSU / Magisk / APatch 中为米步授予 Root 后重试";
+    private static final String IDLE = "尚未抓取运行日志";
+    private static final String READY = "日志包已生成，可选择保存位置";
+    private static final String EXPORT_STATE = "runtime_log_picker_v2";
+    private static Job shared;
     private final Activity activity;
-    private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private RuntimeDiagnosticBundle report;
-    private static volatile RuntimeDiagnosticBundle cachedReport;
-    private static volatile boolean captureActive, stopCapture;
-    private String archivedName;
-    private String pendingName, description = "";
-    private String status = "正在采集诊断信息…";
-    private boolean busy, closed;
+    private final Job job;
+    private String description = "", pickerName;
+    private boolean visible;
     Runnable changed = () -> {};
 
     RuntimeLogController(Activity activity, Bundle state) {
         this.activity = activity;
-        if (state != null) pendingName = state.getString("runtime_log_export");
-        if (state != null) description = state.getString("runtime_log_description", "");
-        if (pendingName != null) status = "正在导出已采集的日志…";
-        report = cachedReport;
-        archivedName = activity.getSharedPreferences("mistep-diagnostic-session",0).getString("lastReport",null);
+        if (shared == null) shared = new Job(activity.getApplicationContext());
+        job = shared;
+        if (state != null) {
+            description = state.getString("runtime_log_description", "");
+            String restored = state.getString(EXPORT_STATE);
+            if (job.staged != null && job.staged.getName().equals(restored)) {
+                pickerName = restored;
+                job.pickerName = restored;
+            }
+        }
     }
 
-    void save(Bundle state) { state.putString("runtime_log_export", pendingName); state.putString("runtime_log_description", description); }
+    void save(Bundle state) {
+        state.putString(EXPORT_STATE, pickerName);
+        state.putString("runtime_log_description", description);
+    }
+
+    void resume() {
+        job.page = this;
+        changed.run();
+    }
+
+    void pause() {
+        if (job.page == this) job.page = null;
+    }
+
+    void close() {
+        pause();
+        if (activity.isFinishing() && pickerName != null && pickerName.equals(job.pickerName)) {
+            job.pickerName = null;
+        }
+    }
+
+    void setVisible(boolean visible) { this.visible = visible; }
     String description() { return description; }
     void description(String text) { description = text; }
-    boolean busy() { return busy || pendingName != null; }
-    boolean canExport() { return !busy() && (report != null || validName(archivedName)); }
-    boolean recording() { return captureActive; }
-    String status() { return status; }
-    String preview() { return report == null ? validName(archivedName)?"已恢复上次录制的诊断包，可直接导出；其中时间与身份以上次录制为准。":"尚未采集。" : RuntimeLogText.tail(report.preview(), RuntimeLogText.PREVIEW); }
-
-    void open() {
-        if(captureActive){busy=true;status="正在录制问题（最长60秒），复现后点结束…";monitor();changed.run();}
-        else if(report!=null||validName(archivedName)){status=report!=null?report.status():"已恢复上次录制的诊断包";changed.run();}
-        else if(!busy())refresh();
+    boolean hasPending() { return job.staged != null; }
+    boolean busy() { return job.operation != null || job.pickerName != null; }
+    String status() { return job.status; }
+    String preview() {
+        if (job.preview != null) return job.preview;
+        return hasPending() ? job.staged.getName() : IDLE;
     }
-    private void monitor() { main.postDelayed(() -> {
-        if(closed)return;
-        if(captureActive)monitor();
-        else {busy=false;report=cachedReport;archivedName=activity.getSharedPreferences("mistep-diagnostic-session",0).getString("lastReport",null);status=report==null?"录制已结束，请刷新检查结果":report.status();changed.run();}
-    },1000); }
+    String actionLabel() {
+        if (job.operation != null) return job.operation;
+        if (job.pickerName != null) return "正在选择保存位置…";
+        return hasPending() ? "保存这次日志包" : "一键抓取日志包";
+    }
 
-    void refresh() {
+    void runAction() {
         if (busy()) return;
-        busy = true; status = "正在采集诊断信息…"; changed.run();
-        String notes = description;
-        worker.execute(() -> {
-            try {
-                RuntimeSystemTrace.Session previous = RuntimeSystemTrace.previous(activity.getApplicationContext());
-                if(previous!=null)RuntimeSystemTrace.finish(activity.getApplicationContext(),previous);
-                RuntimeDiagnosticBundle snapshot = RuntimeDiagnosticCollector.collect(activity.getApplicationContext(), notes, previous==null?null:previous.parts, previous==null?java.util.List.of():previous.attachments);
-                cachedReport=snapshot;
-                if(previous!=null)archive(snapshot);
-                post(() -> { busy = false; report = snapshot; status = snapshot.status(); changed.run(); });
-            } catch (Exception error) {
-                failure(error);
-            }
-        });
-    }
-    void record() {
-        if(captureActive){stopCapture=true;status="正在结束录制并采集诊断…";changed.run();return;}
-        if (busy()) return;
-        busy = true; captureActive=true;stopCapture=false; status = "正在准备系统录制…"; changed.run();
-        String notes = description;
-        worker.execute(() -> {
-            RuntimeSystemTrace.Session session=null;
-            try {
-                session=RuntimeSystemTrace.start(activity.getApplicationContext());
-                if(session.started) {
-                    post(() -> {status="正在录制问题（最长60秒），支持锁屏复现；完成后点结束";toast("已开始录制，请复现问题后返回结束");changed.run();});
-                    long deadline=System.nanoTime()+java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(RuntimeSystemTrace.DURATION_MS);
-                    while(!stopCapture&&System.nanoTime()<deadline)Thread.sleep(200);
-                }
-                RuntimeSystemTrace.finish(activity.getApplicationContext(),session);
-                RuntimeDiagnosticBundle snapshot=RuntimeDiagnosticCollector.collect(activity.getApplicationContext(),notes,session.parts,session.attachments);
-                cachedReport=snapshot;
-                archive(snapshot);
-                post(() -> { busy = false; report = snapshot; status = snapshot.status(); changed.run(); });
-            } catch (Exception error) {
-                if(session!=null)try{RuntimeSystemTrace.finish(activity.getApplicationContext(),session);}catch(Exception cleanup){error.addSuppressed(cleanup);}
-                failure(error);
-            } finally {captureActive=false;post(() -> {busy=false;changed.run();});}
-        });
+        if (hasPending()) openPicker();
+        else job.capture(description);
     }
 
-    void export() {
-        if (!canExport()) return;
-        RuntimeDiagnosticBundle snapshot = report==null?null:report.withDescription(description);
-        busy = true; changed.run();
-        worker.execute(() -> {
-            File file = null;
-            try {
-                File directory = directory();
-                File[] old = directory.listFiles((dir, name) -> validName(name));
-                if (old != null) {
-                    Arrays.sort(old, Comparator.comparingLong(File::lastModified).reversed());
-                    for (int i = 2; i < old.length; i++) if(!old[i].getName().equals(archivedName)) old[i].delete();
-                }
-                file = new File(directory, "report-" + UUID.randomUUID() + ".zip");
-                try (FileOutputStream output = new FileOutputStream(file)) {
-                    if(snapshot!=null)snapshot.writeZip(output);
-                    else Files.copy(new File(directory,archivedName).toPath(),output);
-                }
-                final File ready = file;
-                post(() -> {
-                    busy = false; pendingName = ready.getName();
-                    Intent create = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                            .setType("application/zip").putExtra(Intent.EXTRA_TITLE, "MiStep-diagnostics-"
-                                    + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date()) + ".zip");
-                    try { activity.startActivityForResult(create, EXPORT_REQUEST); }
-                    catch (Exception unavailable) {
-                        pendingName = null; ready.delete(); toast("无法打开文件保存页面，请检查系统文件应用");
-                    }
-                    changed.run();
-                });
-            } catch (Exception error) {
-                if (file != null) file.delete();
-                post(() -> { busy = false; toast("无法准备日志文件，请重试"); changed.run(); });
-            }
-        });
+    void discard() {
+        if (!busy() && hasPending()) job.discard();
+    }
+
+    private void openPicker() {
+        if (busy() || !hasPending() || activity.isFinishing() || activity.isDestroyed()) return;
+        pickerName = job.staged.getName();
+        job.pickerName = pickerName;
+        Intent create = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("application/zip").putExtra(Intent.EXTRA_TITLE, pickerName);
+        try {
+            activity.startActivityForResult(create, EXPORT_REQUEST);
+        } catch (RuntimeException unavailable) {
+            pickerName = null;
+            job.pickerName = null;
+            job.status = "无法打开文件保存页面，日志包已保留";
+            job.toast(job.status);
+        }
+        changed.run();
     }
 
     boolean onResult(int request, int result, Intent data) {
         if (request != EXPORT_REQUEST) return false;
-        String name = pendingName; pendingName = null;
+        String name = pickerName;
+        pickerName = null;
+        if (name == null || !name.equals(job.pickerName)) return true;
+        job.pickerName = null;
+        if (!hasPending() || !name.equals(job.staged.getName())) return true;
         Uri uri = data == null ? null : data.getData();
-        if (result != Activity.RESULT_OK || uri == null) {
-            deletePending(name); changed.run(); open(); return true;
+        if (result != Activity.RESULT_OK) {
+            job.status = "已取消保存，可继续保存这次日志包";
+            changed.run();
+        } else if (uri == null || !"content".equals(uri.getScheme())) {
+            job.status = "未能获取有效保存位置，日志包已保留";
+            changed.run();
+        } else {
+            job.export(uri);
         }
-        if (!"content".equals(uri.getScheme()) || !validName(name)) {
-            deletePending(name); toast("未能获取有效保存位置，请重试"); changed.run(); open(); return true;
-        }
-        busy = true; status = "正在导出日志…"; changed.run();
-        worker.execute(() -> {
-            boolean saved = false;
-            File file = null;
-            try {
-                file = new File(directory(), name);
-                if (!file.isFile() || file.length() > 96L * 1024 * 1024) throw new IllegalStateException("Snapshot unavailable");
-                try (OutputStream output = activity.getContentResolver().openOutputStream(uri, "wt")) {
-                    if (output == null) throw new IllegalStateException("Document unavailable");
-                    Files.copy(file.toPath(), output);
-                }
-                saved = true;
-            } catch (Exception ignored) {
-                // A cancelled/revoked document grant must not fall back to writing elsewhere.
-            } finally { if (file != null) file.delete(); }
-            final boolean success = saved;
-            post(() -> {
-                busy = false; status = success ? "日志已导出，可作为问题反馈附件" : "日志导出失败，请重新选择保存位置";
-                toast(success ? "日志已导出" : "导出失败，请重试"); changed.run();
-            });
-        });
         return true;
     }
 
-    void close() { closed = true; worker.shutdown(); }
-    private void failure(Exception error) {
-        android.util.Log.e("MiStepDiagnostics","Collection failed",error);
-        java.io.StringWriter text=new java.io.StringWriter();error.printStackTrace(new java.io.PrintWriter(text));
-        RuntimeDiagnosticBundle snapshot=new RuntimeDiagnosticBundle(new Date().toString(),java.util.List.of(
-                new RuntimeDiagnosticBundle.Part("99-collection-error.txt","ERROR","本次采集异常原始堆栈；不代表成功",text.toString(),-1,0))).withDescription(description);
-        cachedReport=snapshot;
-        try{archive(snapshot);}catch(Exception ignored){}
-        post(()->{busy=false;report=snapshot;status="采集失败，错误详情可导出反馈";changed.run();});
-    }
-    private void archive(RuntimeDiagnosticBundle snapshot) throws Exception {
-        File saved=new File(directory(),"report-"+UUID.randomUUID()+".zip");
-        try(FileOutputStream output=new FileOutputStream(saved)){snapshot.writeZip(output);}
-        catch(Exception e){saved.delete();throw e;}
-        activity.getSharedPreferences("mistep-diagnostic-session",0).edit().putString("lastReport",saved.getName()).apply();
-        archivedName=saved.getName();
-        File[] old=directory().listFiles((dir,name)->validName(name)&&!name.equals(archivedName)&&!name.equals(pendingName));
-        if(old!=null){Arrays.sort(old,Comparator.comparingLong(File::lastModified).reversed());for(int i=1;i<old.length;i++)old[i].delete();}
-        File rawDir=new File(activity.getCacheDir(),"mistep-native-recordings");
-        java.util.Set<File> keep=new java.util.HashSet<>();
-        for(RuntimeDiagnosticBundle.Attachment a:snapshot.attachments)keep.add(a.file);
-        File[] raw=rawDir.listFiles((dir,name)->name.matches("[a-f0-9]{32}([.]pftrace|-[-a-z0-9.]+[.]txt)"));
-        if(raw!=null)for(File f:raw)if(!keep.contains(f))f.delete();
-    }
-    private void post(Runnable action) {
-        main.post(() -> { if (!closed && !activity.isFinishing() && !activity.isDestroyed()) action.run(); });
-    }
-    private void toast(String text) { Toast.makeText(activity, text, Toast.LENGTH_SHORT).show(); }
-    private File directory() throws Exception {
-        File file = new File(activity.getCacheDir(), "runtime-logs");
-        if (!file.isDirectory() && !file.mkdirs()) throw new IllegalStateException("Cache unavailable");
-        return file;
-    }
-    private void deletePending(String name) {
-        if (!validName(name)) return;
-        worker.execute(() -> { try { new File(directory(), name).delete(); } catch (Exception ignored) {} });
-    }
-    private static boolean validName(String name) {
-        return name != null && name.matches("report-[0-9a-f-]{36}[.](zip|txt)");
+    private static final class Job {
+        private final Context context;
+        private final Handler main = new Handler(Looper.getMainLooper());
+        private final ExecutorService worker = Executors.newSingleThreadExecutor(r ->
+                new Thread(r, "MiStep-diagnostics"));
+        private final File directory;
+        private RuntimeLogController page;
+        private File staged;
+        private String status = IDLE, preview, operation, pickerName;
+
+        Job(Context context) {
+            this.context = context;
+            directory = new File(context.getNoBackupFilesDir(), "runtime-logs");
+            File[] files = directory.listFiles((dir, name) -> RuntimeLogFiles.valid(name));
+            if (files != null) for (File file : files) {
+                if (file.isFile() && file.length() > 0
+                        && (staged == null || file.lastModified() > staged.lastModified())) staged = file;
+            }
+            if (staged != null) status = READY;
+        }
+
+        void capture(String notes) {
+            begin("正在抓取最近日志并打包…");
+            worker.execute(() -> {
+                File temp = new File(directory, ".capture.tmp");
+                try {
+                    RuntimeDiagnosticBundle report = RuntimeDiagnosticCollector.collect(context, notes);
+                    purgeOldCache();
+                    String summary = RuntimeLogText.tail(report.preview(), RuntimeLogText.PREVIEW);
+                    if (!report.rootAvailable()) {
+                        main.post(() -> {
+                            preview = summary;
+                            finish(ROOT_HINT);
+                            toast(ROOT_HINT);
+                        });
+                        return;
+                    }
+                    if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("Staging unavailable");
+                    try (FileOutputStream output = new FileOutputStream(temp)) {
+                        report.writeZip(output);
+                    }
+                    File archive = new File(directory, RuntimeLogFiles.name(new Date()));
+                    Files.move(temp.toPath(), archive.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                            StandardCopyOption.REPLACE_EXISTING);
+                    main.post(() -> {
+                        staged = archive;
+                        preview = summary;
+                        finish(READY);
+                        if (page != null && page.visible) page.openPicker();
+                    });
+                } catch (Exception error) {
+                    temp.delete();
+                    Log.e("MiStepDiagnostics", "Capture failed", error);
+                    main.post(() -> finish("抓取失败，请重试"));
+                }
+            });
+        }
+
+        void export(Uri uri) {
+            File archive = staged;
+            begin("正在保存日志包…");
+            worker.execute(() -> {
+                if (!archive.isFile() || archive.length() == 0) {
+                    boolean cleaned = deleteDocument(uri);
+                    main.post(() -> {
+                        staged = null;
+                        finish(cleaned ? "本地日志包已失效，请重新抓取"
+                                : "本地日志包已失效，请重新抓取。请检查目标位置的空文件");
+                    });
+                    return;
+                }
+                try (OutputStream output = context.getContentResolver().openOutputStream(uri, "wt")) {
+                    if (output == null) throw new IOException("Document unavailable");
+                    Files.copy(archive.toPath(), output);
+                } catch (Exception error) {
+                    boolean cleaned = deleteDocument(uri);
+                    main.post(() -> finish(cleaned ? "保存失败，日志包已保留，可重试"
+                            : "保存失败，日志包已保留。请检查目标位置的残缺文件"));
+                    return;
+                }
+                remove(archive, "日志已导出，可作为问题反馈附件", "日志已导出，待保存副本清理失败");
+            });
+        }
+
+        void discard() {
+            File archive = staged;
+            begin("正在丢弃日志包…");
+            worker.execute(() -> remove(archive, "已丢弃这次抓取", "无法丢弃日志包，请重试"));
+        }
+
+        private void remove(File archive, String success, String failure) {
+            boolean deleted = archive.delete() || !archive.exists();
+            main.post(() -> {
+                if (deleted) staged = null;
+                finish(deleted ? success : failure);
+            });
+        }
+
+        private boolean deleteDocument(Uri uri) {
+            try {
+                // ACTION_CREATE_DOCUMENT returns a newly created document, not an existing file.
+                return DocumentsContract.isDocumentUri(context, uri)
+                        && DocumentsContract.deleteDocument(context.getContentResolver(), uri);
+            } catch (Exception unavailable) {
+                return false;
+            }
+        }
+
+        private void begin(String label) {
+            operation = label;
+            status = label;
+            notifyPage();
+        }
+
+        private void finish(String message) {
+            operation = null;
+            status = message;
+            notifyPage();
+        }
+
+        private void notifyPage() {
+            if (page != null) page.changed.run();
+        }
+
+        private void toast(String message) {
+            if (page != null && page.visible) Toast.makeText(context, message, Toast.LENGTH_SHORT).show();
+        }
+
+        private void purgeOldCache() {
+            File[] oldArchives = new File(context.getCacheDir(), "runtime-logs").listFiles((dir, name) ->
+                    RuntimeLogFiles.valid(name) || name.matches("report-[0-9a-f-]{36}[.]zip"));
+            File[] oldRecordings = new File(context.getCacheDir(), "mistep-native-recordings").listFiles((dir, name) ->
+                    name.matches("[a-f0-9]{32}([.]pftrace|-[-a-z0-9.]+[.]txt)"));
+            if (oldArchives != null) for (File file : oldArchives) file.delete();
+            if (oldRecordings != null) for (File file : oldRecordings) file.delete();
+        }
     }
 }

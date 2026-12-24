@@ -116,7 +116,7 @@ final class MiStepLiveBackdrop implements AutoCloseable {
             view.addOnAttachStateChangeListener(detachListener);
             pendingRemoval = new SurfaceControl.Transaction();
             XposedHelpers.callMethod(pendingRemoval, "remove", surface);
-            pendingRemoval.addTransactionCommittedListener(command -> view.post(command), () -> {
+            MiStepTransactionCommit.add(pendingRemoval, command -> view.post(command), () -> {
                 removedWithDraw = true;
                 close();
             });

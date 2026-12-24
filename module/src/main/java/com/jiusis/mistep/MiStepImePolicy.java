@@ -30,9 +30,7 @@ final class MiStepImePolicy {
     }
 
     static boolean isFocusedTopTask(Object task, Object display, Predicate<Object> lease) {
-        if (display == null || task == null || !Integer.valueOf(6).equals(
-                XposedHelpers.callMethod(task, "getWindowingMode"))
-                || !Boolean.TRUE.equals(XposedHelpers.callMethod(task, "isForceTranslucent"))) return false;
+        if (display == null || task == null || !MiStepSideRoleChange.isSide(task)) return false;
         Rect bounds = (Rect) XposedHelpers.callMethod(task, "getBounds");
         if (bounds == null || bounds.left != 0 || bounds.top != 0
                 || bounds.height() <= 0 || bounds.width() <= 0 || !lease.test(task)) return false;
@@ -89,9 +87,7 @@ final class MiStepImePolicy {
     static boolean isPassiveSideTask(Object task, Object display, Predicate<Object> liveSideLease) {
         if (display == null || task == null
                 || XposedHelpers.callMethod(task, "getDisplayContent") != display) return false;
-        if (!Integer.valueOf(6).equals(
-                XposedHelpers.callMethod(task, "getWindowingMode"))
-                || !Boolean.TRUE.equals(XposedHelpers.callMethod(task, "isForceTranslucent"))) return false;
+        if (!MiStepSideRoleChange.isSide(task)) return false;
         Rect bounds = (Rect) XposedHelpers.callMethod(task, "getBounds");
         return bounds != null && bounds.width() > 0 && bounds.height() > 0
                 && liveSideLease.test(task);

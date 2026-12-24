@@ -25,7 +25,10 @@ methods = '\n'.join(member(s) for s in [
     '    private void finishLiveSwap(',
     '    private void finishLiveCollect(',
     '    private void completeLiveCollect(',
+    '    private void finishLiveHome(',
+    '    private void completeHomePromotion(',
     '    private boolean livePromotionBound(',
+    '    private boolean ownsCellPresentation(',
     '    private void restoreLiveSwapVisual(',
     '    private void requestLiveSwapCancellation(',
     '    private boolean leaveExternalChangeToNative(',
@@ -45,16 +48,21 @@ public class LiveHostRegression {
   void requestLayout(){layouts++;} void invalidate(){invalidates++;}
  }
  static class LiveTask { int id; Object token; String pkg; LiveTask(int i,Object t){id=i;token=t;pkg="main";} }
- static class Slot {
+  void cancelAllSideLaunchPops(){}
+ void cancelSideLaunchPop(Slot slot,boolean restoreSurface){}
+ void beginSideLaunchPopBackdrop(Slot slot){}
+static class Slot {boolean launchPopPending;boolean launchPopDeferCompact;long launchPopGeneration;Object launchPopAnimator;float launchPopFactor=1f;float launchPopAlpha=1f;Object launchPopBackdrop;Object launchPopLease;
   int index=1, taskId=2; Object taskToken=new Object(); Controller controller;
   long taskEpoch=3; String pkg="side";
   boolean occupied=true, taskVisible=true, promoting=true, launching, parked, frozen, modeAdmissionPending;
-  int windowMode=6; View hint=new View();
+  int windowMode=6; View hint=new View(),view=new View();
  }
  static class Promotion {
-  static class Backdrop {int closes;void close(){closes++;}void closeAfterFrame(View v){if(v!=null&&v.layouts==0)throw new AssertionError("backdrop retired before Host restoration");closes++;}} Backdrop liveBackdrop;
+  static class Backdrop {int closes;Runnable onCloseAfterFrame=()->{};void close(){closes++;}void closeAfterFrame(View v){if(v!=null&&v.layouts==0)throw new AssertionError("backdrop retired before Host restoration");onCloseAfterFrame.run();closes++;}} Backdrop liveBackdrop;
   Slot slot; int taskId; Object token; LiveTask previousMain=new LiveTask(1,new Object());
-  boolean cancelled, nativeCompleting, nativeSubmitted, cancelRequested, externalLaunch, nativeHome, nativeFlip, nativeCollect;
+  LiveTask homeBeforeCover=new LiveTask(80,new Object());
+  boolean cancelled, nativeCompleting, nativeSubmitted, cancelRequested, externalLaunch, nativeSwap, nativeHome, nativeFlip, nativeCollect, handoffAttempted, handoffComplete;
+  Object legacySideRequest;
   long liveZoomGuardUntil;
   long sceneEpoch=7,bindingEpoch=3; LiveSwapVisualLease liveVisual;
   ArrayList<LiveSwapVisualLease> peerVisuals=new ArrayList<>();
@@ -92,7 +100,7 @@ public class LiveHostRegression {
  }
  static final int ACTIVE=0,SUSPENDING=1,SUSPENDED=2,SLOT_MAIN=0;
  int scene=ACTIVE;long sceneEpoch=7;boolean screenOn=true,keyguardLocked,transferBusy,inputPass=true,unavailable,geometryRefreshAfterLive,retainedOnExit;
- static class HomeTaskReturn {boolean covers(int id,Object token){return true;}}
+ static class HomeTaskReturn {HomeTaskReturn(){} HomeTaskReturn(int id,Object token,int homeId,Object homeToken){} boolean covers(int id,Object token){return true;}}
  Slot[] slots=new Slot[4];Promotion promotion;HomeTaskReturn coveredHome=new HomeTaskReturn();View root=new View();
  long zoomAnimUntil; Object pendingLiveZoom;
  Queue main=new Queue(),shell=new Queue();Bar statusBar=new Bar();Transitions transitions=new Transitions();
@@ -105,23 +113,42 @@ public class LiveHostRegression {
  boolean mayWriteSideSurface(Slot s){return s.windowMode==6;}
  boolean ordinaryRoot(Object o,int mode){return o instanceof Info&&((Info)o).displayId==0&&((Info)o).mode==mode;}
  void log(String s){}void traceSwapEvent(String s){}void publishDesktopSideTasks(){publishes++;}
+ int legacyReleases;void releaseLegacySideLease(Promotion p,boolean after){legacyReleases++;}
+ void confirmContentDragPromotion(Promotion ticket){check(ticket==null||promotion==null,"drag destination waits for settled task ownership");}
  void setLiveSwapInputBlocked(boolean b){inputPass=b;}
  void scheduleDisplayGeometryRefresh(){}
  void finishPendingSuspend(){suspends++;}
  boolean compactPending,sideScrolling;
+ Object cellMotion;
  void requestCompaction(){compactPending=true;}
  // Placement versus retirement policy is exercised by home-compact-jvm.
- int compactions;void compactCellsAfterCollection(){compactions++;}
- void clearSlot(Slot s){clears++;s.taskId=-1;s.taskToken=null;s.taskEpoch++;}
+ int compactions;void compactCellsAfterCollection(){compactions++;}void compactCells(){compactions++;}
+ void clearSlot(Slot s){clears++;s.taskId=-1;s.taskToken=null;s.taskEpoch++;s.occupied=s.promoting=false;updateCellSurfaceVisibility(s);}
  void bindTask(Slot s,int id,Object t){binds++;s.taskId=id;s.taskToken=t;s.taskEpoch++;ownedTasks.putIfAbsent(t,new OwnedTask(t));}
  void writeZoom(boolean on){}
- void updateCellSurfaceVisibility(Slot s){}
+ void updateCellSurfaceVisibility(Slot s){if(ownsCellPresentation(s))s.view.setAlpha(s.occupied?1f:0f);}
  void resumeNotificationLaunch(Promotion p){}
+ void releaseCompactSnapshot(Promotion p){}void finishSwapPreview(Promotion p,long delay){}
  void updateHint(Slot s){}
  void updateTouchRegion(Slot s){}
  void finishPromotionFocus(Promotion p,Runnable done,int attempt){focuses++;focus=done;}
- void finishLiveHome(Promotion p, MiStepLiveSwap.Result r){}
  __METHODS__
+ void homeCompletion(){
+  Promotion p=promotion;p.nativeSwap=p.nativeHome=true;
+  Slot cell=p.slot,peer=slots[2];peer.promoting=false;
+  View backing=p.liveVisual.backing;
+  Promotion.Backdrop backdrop=new Promotion.Backdrop();p.liveBackdrop=backdrop;
+  backdrop.onCloseAfterFrame=()->check(cell.view.alpha==0f&&backing.alpha==1f&&peer.view.alpha==1f,
+      "Home promotion closes only the empty cell hole before the shared blur hands back to Host");
+  finishLiveHome(p,new MiStepLiveSwap.Result(true,false,null));
+  check(promotion==p&&!cell.occupied&&cell.view.alpha==1f&&backing.alpha==0f&&backdrop.closes==0,
+      "do not reveal the empty cell before native handoff and final focus");
+  focus.run();
+  check(promotion==null&&p.cancelled&&backdrop.closes==1&&statusBar.finishes==1&&compactions==1
+      &&!inputPass&&binds==0,"Home promotion restores once without rebinding a real task");
+  focus.run();
+  check(backdrop.closes==1&&statusBar.finishes==1&&compactions==1,"duplicate Home focus callback does not restore twice");
+ }
  void collectCompletion(){
   Promotion p=promotion;p.nativeCollect=true;finishLiveCollect(p,new MiStepLiveSwap.Result(true,true,null));
   check(promotion==p&&!p.cancelled&&p.nativeCompleting&&focuses==1&&inputPass,"collect retains input and ticket until Home focus handoff");
@@ -221,6 +248,7 @@ public class LiveHostRegression {
   backing.alpha=.6f;lease.restore();check(backing.alpha==.6f,"restoration idempotent");
   new LiveHostRegression().nativeRoleCompletion();new LiveHostRegression().cancellation();new LiveHostRegression().beforeSubmission();new LiveHostRegression().uncertainRoles();new LiveHostRegression().uncertainCollect();new LiveHostRegression().staleCompletion();new LiveHostRegression().staleEpoch();new LiveHostRegression().guard();
   new LiveHostRegression().zoomGuardCompletion();new LiveHostRegression().newerZoomGuard();new LiveHostRegression().uncertainZoomGuard();
+  new LiveHostRegression().homeCompletion();
   new LiveHostRegression().collectCompletion();new LiveHostRegression().collectCancellation();
   System.out.println("actual Host live completion/cancel/visual/external guard checks="+checks+" passed");
  }

@@ -1,5 +1,7 @@
 package com.jiusis.mistep;
 
+import android.os.Build;
+
 import android.view.SurfaceControl;
 import android.view.animation.AnimationSet;
 import android.view.animation.AnimationUtils;
@@ -12,6 +14,105 @@ public class RotationAnimationTest {
     static int checks;
     static void check(boolean v,String s) { checks++; if(!v) throw new AssertionError(s); }
     static FakeRotationActivity fresh() { AnimationUtils.extension=false; AnimationUtils.probe.reset(); return new FakeRotationActivity(); }
+
+    static class LegacyRecord {
+        int calls, changes = -1;
+        boolean preserved = true;
+
+        boolean ensureActivityConfiguration(int globalChanges, boolean preserveWindow) {
+            calls++;
+            changes = globalChanges;
+            preserved = preserveWindow;
+            return true;
+        }
+    }
+
+    static void checkApi33Animation() {
+        int sdk = Build.VERSION.SDK_INT;
+        try {
+            Build.VERSION.SDK_INT = 33;
+            FakeLegacyRotationActivity activity = new FakeLegacyRotationActivity();
+            activity.mTransitionController = null;
+            activity.task.mTransitionController = null;
+            activity.task.parent = new FakeLegacyRotationActivity.Parent();
+            activity.task.parent.transition = true;
+            check(MiStepRotationAnimation.inTransition(activity), "legacy traversal honors a real ancestor owner");
+            check(!MiStepRotationAnimation.start(activity, 0, 1)
+                    && activity.mWmService.lastAnimator == null, "ancestor transition still blocks legacy animation");
+            activity.task.parent.transition = false;
+            check(MiStepRotationAnimation.start(activity, 0, 1),
+                    "legacy rotation animates without a transition controller or leash getter");
+            SurfaceAnimator animator = activity.mWmService.lastAnimator;
+            SurfaceControl clip = animator.leash.parent;
+            check(activity.transitionQueries == 0 && activity.task.transitionQueries == 0
+                    && activity.task.parent.transitionQueries > 0, "only null controllers are skipped");
+            check(activity.surface.parent == animator.leash && clip.parent == activity.parentSurface,
+                    "legacy no-leash rotation wraps only the live activity");
+            animator.finish();
+            check(activity.surface.parent == activity.parentSurface && !clip.valid
+                    && !MiStepRotationAnimation.owns(activity), "legacy finish restores parent and drops the clip");
+
+            SurfaceControl fixed = new SurfaceControl();
+            fixed.parent = activity.parentSurface;
+            activity.setLegacyLeash(fixed);
+            check(MiStepRotationAnimation.fixedRotationLeash(activity) == fixed,
+                    "existing API 33 rotation leash is read without invoking its creator");
+            check(MiStepRotationAnimation.start(activity, 1, 0), "legacy rotation with existing carrier");
+            animator = activity.mWmService.lastAnimator;
+            clip = animator.leash.parent;
+            check(fixed.parent == animator.leash && activity.surface.parent == activity.parentSurface,
+                    "only the existing rotation carrier is wrapped");
+            check(MiStepRotationAnimation.cancel(activity) && fixed.parent == activity.parentSurface
+                    && !clip.valid && !MiStepRotationAnimation.owns(activity), "legacy cancel releases exact ownership");
+
+            for (int modernSdk = 34; modernSdk <= 37; modernSdk++) {
+                Build.VERSION.SDK_INT = modernSdk;
+                boolean missing = false;
+                try { MiStepRotationAnimation.fixedRotationLeash(activity); }
+                catch (NoSuchMethodError expected) { missing = true; }
+                check(missing, "newer SDKs retain the native getter contract");
+                FakeRotationActivity modern = fresh();
+                modern.transition = true;
+                check(MiStepRotationAnimation.inTransition(modern) && modern.transitionQueries == 1,
+                        "newer SDKs retain native transition checks");
+            }
+        } finally {
+            Build.VERSION.SDK_INT = sdk;
+        }
+    }
+
+    static void checkLegacyRelease() {
+        FakeRotationActivity first = fresh();
+        FakeRotationActivity second = fresh();
+        FakeRotationActivity detached = fresh();
+        detached.detached = true;
+        LegacyRecord firstRecord = new LegacyRecord();
+        LegacyRecord secondRecord = new LegacyRecord();
+        first.activityRecord = firstRecord;
+        second.activityRecord = secondRecord;
+        FakeRotationActivity.State state = new FakeRotationActivity.State();
+        for (FakeRotationActivity token : new FakeRotationActivity[]{first, second, detached}) {
+            state.mAssociatedTokens.add(token);
+            token.mFixedRotationTransformState = state;
+        }
+
+        Build.VERSION.SDK_INT = 34;
+        MiStepRotationAnimation.finishLocalRotation(first);
+        check(first.finishes == 1 && first.finishCallback != null, "legacy release uses native finish callback");
+        check(first.mFixedRotationTransformState == null && second.mFixedRotationTransformState == null,
+                "legacy release clears shared native rotation for both attached activities");
+        check(first.configurations == 1 && firstRecord.calls == 1
+                        && firstRecord.changes == 0 && !firstRecord.preserved,
+                "legacy first activity uses the native configuration refresh arguments");
+        check(second.configurations == 1 && secondRecord.calls == 1
+                        && secondRecord.changes == 0 && !secondRecord.preserved,
+                "legacy refresh continues to the other live activity");
+        check(detached.configurations == 0 && detached.ensured == 0,
+                "detached token is excluded from configuration refresh");
+        MiStepRotationAnimation.finishLocalRotation(first);
+        check(first.finishes == 1 && firstRecord.calls == 1, "already released legacy state is ignored");
+        Build.VERSION.SDK_INT = 35;
+    }
     static void cornersInside(Matrix matrix,int width,int height,String label) {
         float[] m=new float[9];matrix.getValues(m);
         for(int x:new int[]{0,width})for(int y:new int[]{0,height}) {
@@ -101,6 +202,8 @@ public class RotationAnimationTest {
         boolean rejected=false;try{MiStepRotationAnimation.finishLocalRotation(a);}catch(IllegalStateException e){rejected=true;}
         check(rejected&&a.finishes==0&&a.mFixedRotationTransformState==state,"foreign shared state refuses finish");
         a=fresh();MiStepRotationAnimation.finishLocalRotation(a);check(a.finishes==0,"already released native state untouched");
+        checkLegacyRelease();
+        checkApi33Animation();
         checkRecordedAndIntermediateFrames();
         System.out.println("RotationAnimation checks="+checks+" passed (production bridge; native-shaped fakes, not visual acceptance)");
     }

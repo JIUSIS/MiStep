@@ -33,9 +33,10 @@ public class TopConfigRegression {
  static class Service {int calls,last=-1;void setFocusedTask(int id){calls++;last=id;}}
  Service service=new Service();Object applied;
  static TopConfigRegression active;
- static class SyncTransaction {Executor executor;Runnable callback;}
+ static class SyncTransaction {Executor executor;Runnable callback;public void addTransactionCommittedListener(Executor executor,Runnable callback){this.executor=executor;this.callback=callback;}}
  static class ShellCompat {
   static Object transaction(Object organizer,Object wct,String name,Object token,Object value){return XposedHelpers.callMethod(wct,name,token,value);}
+  static void removeTaskViewCaptionInsets(Object wct,Object token,Object controller,int type){}
   static void call(Object shell,String name,Runnable action){
    check(shell==active.shell&&name.equals("runOnIdle"),"native return waits on the real Shell queue");
    active.idleQueue.add(action);
@@ -48,7 +49,6 @@ public class TopConfigRegression {
   static Object callStaticMethod(Class<?>c,String name,Object...args){return active.service;}
   static Object getObjectField(Object o,String name){
    if(name.equals("mTaskOrganizer"))return active.service;
-   if(name.equals("mCaptionInsetsOwner"))return null;
    if(name.equals("mTransitions"))return active.shell;
    if(name.equals("mTaskToken"))return "upper";
    return ((Info)o).token;
@@ -75,6 +75,8 @@ public class TopConfigRegression {
   boolean ordinaryRoot(Object i,int m){return i instanceof Info&&((Info)i).mode==m;}
   boolean returnTicketCurrent(Promotion p){return currentTicket;}
   void checkReturned(Slot s,Promotion p,int attempt,Runnable success,Consumer<String> failure){returned++;success.run();}
+ void roleWct(Object wct,String name,Object token,Object value,Slot preferred){ShellCompat.transaction(service,wct,name,token,value);}
+ Object shellTransitionsObject(){return shell;}
 '''+member('    private void applyTopConfiguration(')+member('    private void applyFullscreenBounds(')+member('    private Object fullscreenExitTransaction(')+member('    private void appendTaskViewExitOverrides(')+member('    private void finishNativeReturnWhenIdle(')+member('    private void applyRetainedDesktopReturn(')+member('    private void restoreRetainedMainOpacityAfterHandoff(')+member('    private void restoreTopMainOpacity(')+member('    private void restoreMainOpacity(')+member('    private void preferMainAfterTopChange(')+'''
  static TopConfigRegression host(){
   var h=new TopConfigRegression();active=h;h.infos.add(new Info(1,1,"home",false));h.infos.add(new Info(42,6,"upper",true));return h;
@@ -167,5 +169,6 @@ paths=[]
 for name,text in files.items():
  p=out/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(text,encoding='utf-8');paths.append(str(p))
 jdk=Path(os.environ['MISTEP_JAVA_BIN'])
-subprocess.run([str(jdk/'javac.exe'),'-encoding','UTF-8','--release','17','-d',str(out),*paths,str(src/'TopTaskGeometry.java')],check=True)
+subprocess.run([str(jdk/'javac.exe'),'-encoding','UTF-8','--release','17','-d',str(out),*paths,
+                str(src/'TopTaskGeometry.java'),str(src/'MiStepTransactionCommit.java')],check=True)
 subprocess.run([str(jdk/'java.exe'),'-cp',str(out),'com.jiusis.mistep.TopConfigRegression'],check=True)

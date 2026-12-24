@@ -17,6 +17,7 @@ methods='\n'.join(method(s) for s in [
     '    private Slot slotAtPoint(', '    private boolean trackSideScroll(',
     '    private float sidePitch(', '    private void recycleSideVelocity(',
     '    private boolean clipToSideViewport(', '    private void updateTouchRegion(',
+    '    private boolean fixedCellOutsideLayout(',
 ])
 created=method('    private boolean onTaskViewCreated(')
 assert '(sideInputViewport == null ? root : sideInputViewport).addView(view, lp)' in created
@@ -40,7 +41,10 @@ public class SideTouchRegression {
   int[] bounds;Region(int l,int t,int r,int b){bounds=new int[]{l,t,r,b};}Region(Rect r){this(r.l,r.t,r.r,r.b);}
  }
  public static class View {Region obscured;public void setObscuredTouchRegion(Region r){obscured=r;}}
- static class Slot {int index,sideRow=-1;boolean sideShown,promoting,launching,closing,frozen,parked,occupied=true,injecting;View view=new View();int[]rect={0,0,100,200};long taskEpoch,touchTaskEpoch,touchSceneEpoch;MotionEvent bufferedDown;}
+  void cancelAllSideLaunchPops(){}
+ void cancelSideLaunchPop(Slot slot,boolean restoreSurface){}
+ void beginSideLaunchPopBackdrop(Slot slot){}
+static class Slot {boolean launchPopPending;boolean launchPopDeferCompact;long launchPopGeneration;Object launchPopAnimator;float launchPopFactor=1f;float launchPopAlpha=1f;Object launchPopBackdrop;Object launchPopLease;int index,sideRow=-1;boolean sideShown,promoting,launching,closing,frozen,parked,occupied=true,injecting;View view=new View();int[]rect={0,0,100,200};long taskEpoch,touchTaskEpoch,touchSceneEpoch;MotionEvent bufferedDown;}
  static class FrameLayout {
   int dispatches;
   FrameLayout(Context ctx) {}
@@ -60,6 +64,7 @@ public class SideTouchRegression {
   void recycle(){}
  }}}
  boolean canMoveSideRows(){return !taskCellsCovered;}
+ boolean legacyTaskView(Slot slot){return false;}
  int maxSideOffset(){return 3;}
  boolean isSideMotionRunning(){return false;}
  void cancelSideAnimator(){}

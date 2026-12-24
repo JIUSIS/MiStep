@@ -5,7 +5,11 @@ public final class RuntimeLogTextTest {
     private static void check(boolean value) { checks++; if (!value) throw new AssertionError(checks); }
     public static void main(String[] args) {
         check(!RuntimeLogText.hasEntries("[LSPosed 模块近期日志]\n未找到可读日志"));
-        check(RuntimeLogText.hasEntries("11-05 1000 MiStepProbe: native swap error"));
+        for (String filter : RuntimeLogText.logcatFilters().split(" ")) {
+            String tag = filter.split(":")[0];
+            check(RuntimeLogText.hasEntries("12-06 18:55:00.000  1737  1737 I " + tag + ": test"));
+        }
+        check(!RuntimeLogText.hasEntries("12-06 18:55:00.000  1737  1737 I Unrelated: MiStepRawInput: test"));
         check(RuntimeLogText.hasEntries("[com.jiusis.mistep,XposedBridge] exception"));
         check(!RuntimeLogText.hasEntries("OtherModule: other app details"));
         check(RuntimeLogText.tail("运行日志😀", 50).equals("运行日志😀"));

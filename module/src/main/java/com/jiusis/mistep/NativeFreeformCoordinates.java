@@ -12,10 +12,13 @@ final class NativeFreeformCoordinates {
     private static final ThreadLocal<MotionEvent> velocityEvent = new ThreadLocal<>();
     static void install(ClassLoader cl) {
         try {
-            Class<?> touchState = XposedHelpers.findClass(
-                    "com.android.wm.shell.multitasking.miuifreeform.MiuiFreeformModeTouchState", cl);
-            Class<?> velocity = XposedHelpers.findClass(
-                    "com.android.wm.shell.multitasking.common.MultiTaskingVelocityMonitor", cl);
+            // OS1 的小窗事件仍采样 raw 坐标，类名位于拆分前的 Shell 包。
+            Class<?> touchState = ShellCompat.findPreferredClass(cl,
+                    "com.android.wm.shell.multitasking.miuifreeform.MiuiFreeformModeTouchState",
+                    "com.android.wm.shell.miuifreeform.MiuiFreeformModeTouchState");
+            Class<?> velocity = ShellCompat.findPreferredClass(cl,
+                    "com.android.wm.shell.multitasking.common.MultiTaskingVelocityMonitor",
+                    "com.android.wm.shell.miuifreeform.VelocityMonitor");
             XposedHelpers.findAndHookMethod(velocity, "update", float[].class, new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam p) {
                     MotionEvent event = velocityEvent.get();

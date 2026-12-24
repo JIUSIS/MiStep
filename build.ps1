@@ -39,8 +39,8 @@ $recommendedScope = @($manifest.manifest.application.'meta-data' | Where-Object 
     $_.GetAttribute('name',$ns) -ceq 'xposedscope'
 })
 if ($recommendedScope.Count -ne 1 -or
-    $recommendedScope[0].GetAttribute('value',$ns) -cne 'android;com.android.systemui;com.android.settings') {
-    throw 'Recommended scope must contain system framework, SystemUI and the Settings entry host.'
+    $recommendedScope[0].GetAttribute('value',$ns) -cne 'android;com.android.systemui;com.android.settings;com.miui.contentcatcher;com.miui.contentextension') {
+    throw 'Recommended scope must contain framework, SystemUI, Settings and both Xiaomi content sources.'
 }
 $entry = Get-Content -LiteralPath (Join-Path $src 'java\com\jiusis\mistep\HostEntry.java') -Raw
 if ([regex]::Matches($entry,[regex]::Escape($version.runtimeMarker)).Count -ne 3) { throw 'Runtime markers mismatch.' }
@@ -61,6 +61,8 @@ $native = Join-Path $out 'native\libmistep_raw.so'
 if ($LASTEXITCODE -ne 0) { throw 'Native source compilation failed.' }
 & $clang @common (Join-Path $root 'tests\native_raw_input_test.cpp') -ldl -lm -o (Join-Path $out 'native\native-raw-selftest')
 if ($LASTEXITCODE -ne 0) { throw 'Native selftest source compilation failed.' }
+& $clang @common (Join-Path $root 'tests\native_elf_symbols_test.cpp') -o (Join-Path $out 'native\native-elf-symbols-selftest')
+if ($LASTEXITCODE -ne 0) { throw 'Native ELF symbol selftest source compilation failed.' }
 & (Join-Path $bt 'aapt2.exe') compile --dir 'module\src\main\res' -o 'build\resources.zip'
 if ($LASTEXITCODE -ne 0) { throw 'Resource compilation failed.' }
 $base = Join-Path $out 'base.apk'
@@ -70,12 +72,12 @@ New-Item -ItemType Directory -Force -Path $assetStage,$legalStage | Out-Null
 Copy-Item -LiteralPath (Join-Path $root 'LICENSE'),(Join-Path $root 'THIRD_PARTY_NOTICES.md') -Destination $legalStage -Force
 Copy-Item -Path (Join-Path $root 'libs\licenses\*') -Destination $legalStage -Force
 "Mi Step $($version.name)`nPackage: com.jiusis.mistep`nSource: https://github.com/JIUSIS/MiStep`nLicense: LicenseRef-MiStep-NC-SA-1.0`nChinese LICENSE text controls. Third-party licenses remain unchanged.`n" | Set-Content -LiteralPath (Join-Path $legalStage 'SOURCE.txt') -Encoding utf8
-& (Join-Path $bt 'aapt2.exe') link -o 'build\base.apk' -I $android --manifest 'module\src\main\AndroidManifest.xml' -A 'module\src\main\assets' --min-sdk-version 34 --target-sdk-version 37 'build\resources.zip'
+& (Join-Path $bt 'aapt2.exe') link -o 'build\base.apk' -I $android --manifest 'module\src\main\AndroidManifest.xml' -A 'module\src\main\assets' --min-sdk-version 33 --target-sdk-version 37 'build\resources.zip'
 if ($LASTEXITCODE -ne 0) { throw 'Resource linking failed.' }
 $jar = Join-Path $out 'classes.jar'
 & (Join-Path $javaBin 'jar.exe') --create --file $jar -C $env:MISTEP_CLASSES .
 if ($LASTEXITCODE -ne 0) { throw 'Class archive failed.' }
-& (Join-Path $bt 'd8.bat') --min-api 34 --lib $android --lib $xposed --output (Join-Path $out 'dex') $jar
+& (Join-Path $bt 'd8.bat') --min-api 33 --lib $android --lib $xposed --output (Join-Path $out 'dex') $jar
 if ($LASTEXITCODE -ne 0) { throw 'DEX compilation failed.' }
 $stage = Join-Path $out 'stage'
 New-Item -ItemType Directory -Force -Path (Join-Path $stage 'lib\arm64-v8a') | Out-Null

@@ -18,6 +18,160 @@ final class MiStepDesktopLaunchBridge {
     static final String PREPARE_TOP = "com.jiusis.mistep.PREPARE_TOP_VIEWPORT";
     private static Registry current;
     private static PendingTop pendingTop;
+    private static PendingLegacySide pendingLegacySide;
+    private static final java.util.Map<IBinder, PendingLegacySideLaunch> pendingLegacySideLaunches =
+            new java.util.HashMap<>();
+    private static final ThreadLocal<Boolean> resolvingLaunchCookieTaskInfo = new ThreadLocal<>();
+
+    private static final class PendingLegacySide {
+        final IBinder owner, request;
+        final Object task;
+        /** 仅在 MIUI 14 收纳动画期间为精确全屏任务开启透底唤醒，使真实桌面在缩窗前即完成绘制。 */
+        final boolean collectReveal;
+        final long expires = SystemClock.uptimeMillis() + 5000L;
+
+        PendingLegacySide(IBinder owner, IBinder request, Object task, boolean collectReveal) {
+            this.owner = owner;
+            this.request = request;
+            this.task = task;
+            this.collectReveal = collectReveal;
+        }
+
+        boolean alive(Registry state) {
+            return state != null && owner.equals(state.owner)
+                    && owner.isBinderAlive() && SystemClock.uptimeMillis() <= expires;
+        }
+    }
+
+    private static final class PendingLegacySideLaunch {
+        final IBinder owner, request, cookie;
+        final int userId, displayId;
+        final long expires = SystemClock.uptimeMillis() + 5000L;
+
+        PendingLegacySideLaunch(IBinder owner, IBinder request, IBinder cookie,
+                int userId, int displayId) {
+            this.owner = owner;
+            this.request = request;
+            this.cookie = cookie;
+            this.userId = userId;
+            this.displayId = displayId;
+        }
+
+        boolean alive(Registry state) {
+            return state != null && owner.equals(state.owner) && owner.isBinderAlive()
+                    && SystemClock.uptimeMillis() <= expires;
+        }
+
+        boolean matches(Object task, Registry state) {
+            if (!alive(state) || task == null || android.os.Build.VERSION.SDK_INT != 33) return false;
+            try {
+                Object info = XposedHelpers.callMethod(task, "getTaskInfo");
+                if (info == null || XposedHelpers.getIntField(info, "userId") != userId
+                        || XposedHelpers.getIntField(info, "displayId") != displayId
+                        || !Integer.valueOf(6).equals(XposedHelpers.callMethod(info, "getWindowingMode"))
+                        || Boolean.TRUE.equals(XposedHelpers.callMethod(info, "hasParentTask"))
+                        || !Integer.valueOf(1).equals(XposedHelpers.callMethod(info, "getActivityType")))
+                    return false;
+                Object cookies = XposedHelpers.getObjectField(info, "launchCookies");
+                return cookies instanceof java.util.Collection && ((java.util.Collection<?>) cookies).contains(cookie);
+            } catch (Throwable stale) { return false; }
+        }
+    }
+
+    /** Acknowledged on the existing permission-protected scene receiver, under WM's lock. */
+    static synchronized boolean prepareLegacySide(Object service, Bundle row) {
+        try {
+            IBinder owner = row.getBinder("owner"), request = row.getBinder("request");
+            if (current == null || !current.owner.equals(owner) || !owner.isBinderAlive()
+                    || current.retained || request == null || row.getBinder("task") == null) return false;
+            Object task = taskFromBinder(service.getClass().getClassLoader(), row.getBinder("task"));
+            if (!legacyIdentity(task, row) || !Integer.valueOf(1).equals(
+                    XposedHelpers.callMethod(task, "getWindowingMode"))) return false;
+            Object info = XposedHelpers.callMethod(task, "getTaskInfo");
+            if (!Integer.valueOf(1).equals(XposedHelpers.callMethod(info, "getActivityType"))
+                    || Boolean.TRUE.equals(XposedHelpers.callMethod(info, "hasParentTask"))) return false;
+            boolean collectReveal = row.getBoolean("collectReveal", false);
+            pendingLegacySide = new PendingLegacySide(owner, request, task, collectReveal);
+            return true;
+        } catch (Throwable stale) { return false; }
+    }
+
+    /** 释放精确的 Legacy 副格预租约，返回本次是否撤销了收纳透底租约以触发 WM 可见性刷新。 */
+    static synchronized boolean releaseLegacySide(IBinder owner, IBinder request) {
+        PendingLegacySide pending = pendingLegacySide;
+        if (pending != null && owner != null && request != null
+                && pending.owner.equals(owner) && pending.request.equals(request)) {
+            boolean revealed = pending.collectReveal;
+            pendingLegacySide = null;
+            return revealed;
+        }
+        return false;
+    }
+
+    /** 仅在 Android 13 收纳动画尚未提交 WCT 前，允许被收纳的精确全屏根任务临时透出底层真实桌面。 */
+    static synchronized boolean isLegacyCollectReveal(Object task) {
+        if (android.os.Build.VERSION.SDK_INT != 33 || task == null) return false;
+        PendingLegacySide pending = pendingLegacySide;
+        if (pending == null || !pending.collectReveal || pending.task != task || !pending.alive(current))
+            return false;
+        try {
+            return Integer.valueOf(1).equals(XposedHelpers.callMethod(task, "getWindowingMode"));
+        } catch (Throwable stale) {
+            return false;
+        }
+    }
+
+    /** Exact one-launch lease keyed by TaskView's launch cookie, before a side task exists. */
+    static synchronized boolean prepareLegacySideLaunch(Object service, Bundle row) {
+        try {
+            IBinder owner = row.getBinder("owner"), request = row.getBinder("request");
+            IBinder cookie = row.getBinder("cookie");
+            int user = row.getInt("userId", -1), display = row.getInt("displayId", -1);
+            if (android.os.Build.VERSION.SDK_INT != 33 || current == null || owner == null
+                    || !current.owner.equals(owner) || !owner.isBinderAlive() || current.retained
+                    || request == null || cookie == null || user < 0 || display != 0) return false;
+            pendingLegacySideLaunches.put(cookie, new PendingLegacySideLaunch(owner, request, cookie, user, display));
+            return true;
+        } catch (Throwable stale) { return false; }
+    }
+
+    static synchronized void releaseLegacySideLaunch(IBinder owner, IBinder request) {
+        pendingLegacySideLaunches.values().removeIf(pending ->
+                pending.owner.equals(owner) && pending.request.equals(request));
+    }
+
+    static synchronized boolean hasPreparedLegacySide(Object task) {
+        return pendingLegacySide != null && pendingLegacySide.task == task && pendingLegacySide.alive(current);
+    }
+
+    private static Object taskFromBinder(ClassLoader loader, IBinder binder) {
+        return XposedHelpers.callStaticMethod(XposedHelpers.findClass(
+                "com.android.server.wm.WindowContainer", loader), "fromBinder", binder);
+    }
+
+    private static boolean legacyIdentity(Object task, Bundle row) {
+        if (task == null || row == null || row.getInt("displayId", -1) != 0
+                || row.getInt("taskId", -1) != XposedHelpers.getIntField(task, "mTaskId")
+                || row.getInt("userId", -1) != XposedHelpers.getIntField(task, "mUserId")) return false;
+        Object display = XposedHelpers.callMethod(task, "getDisplayContent");
+        return display != null && Integer.valueOf(0).equals(XposedHelpers.callMethod(display, "getDisplayId"))
+                && row.getBinder("task") != null
+                && taskFromBinder(task.getClass().getClassLoader(), row.getBinder("task")) == task;
+    }
+
+    static ArrayList<Object> currentLegacySideTasks(ClassLoader loader) {
+        ArrayList<Object> result = new ArrayList<>();
+        Registry state;
+        synchronized (MiStepDesktopLaunchBridge.class) { state = current; }
+        if (state == null || !state.owner.isBinderAlive()) return result;
+        for (Bundle row : state.recentsRows) {
+            try {
+                Object task = taskFromBinder(loader, row.getBinder("task"));
+                if (legacyIdentity(task, row)) result.add(task);
+            } catch (Throwable stale) { /* Exact attached task no longer exists. */ }
+        }
+        return result;
+    }
 
     private static final class PendingTop {
         final IBinder owner, token;
@@ -62,6 +216,13 @@ final class MiStepDesktopLaunchBridge {
         synchronized(MiStepDesktopLaunchBridge.class) {p=pendingTop;}
         if(p==null || task==null || !p.owner.isBinderAlive() || SystemClock.uptimeMillis()>p.deadline)return false;
         try {
+            if (android.os.Build.VERSION.SDK_INT == 33) {
+                return MiStepSideRoleChange.isMode6(task)
+                        && XposedHelpers.getIntField(task, "mTaskId") == p.id
+                        && XposedHelpers.getIntField(task, "mUserId") == p.user
+                        && taskFromBinder(task.getClass().getClassLoader(), p.token) == task
+                        && p.bounds.equals(XposedHelpers.callMethod(task, "getBounds"));
+            }
             Object info=XposedHelpers.callMethod(task,"getTaskInfo");
             Object binder=XposedHelpers.callMethod(XposedHelpers.getObjectField(info,"token"),"asBinder");
             return XposedHelpers.getIntField(info,"taskId")==p.id && XposedHelpers.getIntField(info,"userId")==p.user
@@ -203,6 +364,25 @@ final class MiStepDesktopLaunchBridge {
         if (state == null || !state.owner.isBinderAlive()) return null;
         try {
             if (!Integer.valueOf(6).equals(XposedHelpers.callMethod(task, "getWindowingMode"))) return null;
+            if (android.os.Build.VERSION.SDK_INT == 33) {
+                // TaskInfo can query TaskFragment visibility while WM is already in that traversal.
+                for (Bundle row : state.recentsRows)
+                    if (legacyIdentity(task, row)) return state;
+                if (!Boolean.TRUE.equals(resolvingLaunchCookieTaskInfo.get())) {
+                    ArrayList<PendingLegacySideLaunch> launches;
+                    synchronized (MiStepDesktopLaunchBridge.class) {
+                        launches = new ArrayList<>(pendingLegacySideLaunches.values());
+                    }
+                    resolvingLaunchCookieTaskInfo.set(true);
+                    try {
+                        for (PendingLegacySideLaunch launch : launches)
+                            if (launch.matches(task, state)) return launch;
+                    } finally { resolvingLaunchCookieTaskInfo.remove(); }
+                }
+                synchronized (MiStepDesktopLaunchBridge.class) {
+                    return hasPreparedLegacySide(task) ? pendingLegacySide : null;
+                }
+            }
             Object info = XposedHelpers.callMethod(task, "getTaskInfo");
             int id = XposedHelpers.getIntField(info, "taskId");
             int user = XposedHelpers.getIntField(info, "userId");
@@ -220,6 +400,11 @@ final class MiStepDesktopLaunchBridge {
     }
 
     static synchronized boolean recentsLeaseAlive(Object lease) {
+        if (lease instanceof PendingLegacySide)
+            return lease == pendingLegacySide && pendingLegacySide.alive(current);
+        if (lease instanceof PendingLegacySideLaunch)
+            return pendingLegacySideLaunches.get(((PendingLegacySideLaunch) lease).cookie) == lease
+                    && ((PendingLegacySideLaunch) lease).alive(current);
         return current == lease && current != null && current.owner.isBinderAlive();
     }
 
@@ -265,6 +450,12 @@ final class MiStepDesktopLaunchBridge {
         if(state==null || !state.owner.isBinderAlive() || state.topInput==null || task==null)return false;
         try {
             Bundle row=state.topInput;
+            if (android.os.Build.VERSION.SDK_INT == 33) {
+                boolean exact = legacyIdentity(task, row);
+                synchronized (MiStepDesktopLaunchBridge.class) {
+                    return exact && current == state && state.owner.isBinderAlive();
+                }
+            }
             Object info=XposedHelpers.callMethod(task,"getTaskInfo");
             Object token=XposedHelpers.getObjectField(info,"token");
             boolean exact=XposedHelpers.getIntField(info,"taskId")==row.getInt("taskId",-1)
@@ -287,12 +478,13 @@ final class MiStepDesktopLaunchBridge {
         try {
             int uid = Binder.getCallingUid();
             String[] callers = context.getPackageManager().getPackagesForUid(uid);
-            if (callers == null || !Arrays.asList(callers).contains("com.miui.home")) return false;
+            if (!HomePackages.isHome(callers)) return false;
             Intent launch = null;
             String caller = null;
             for (Object arg : args) {
                 if (arg instanceof Intent) launch = (Intent) arg;
-                else if ("com.miui.home".equals(arg)) caller = (String) arg;
+                // 参数表里混有 Integer/Binder 等非字符串对象，必须先判类型再强转。
+                else if (arg instanceof String && HomePackages.isHome((String) arg)) caller = (String) arg;
             }
             String pkg = DesktopIconLaunchPolicy.packageForLauncherEntry(caller,
                     launch == null ? null : launch.getAction(),
@@ -343,7 +535,9 @@ final class MiStepDesktopLaunchBridge {
                 }
             }
             if (found == null) return false;
-            return dispatch(context, state, found);
+            if (!dispatch(context, state, found)) return false;
+            abortCallerRemoteTransition(args); // 锁外释放调用方（桌面）注入的 RemoteTransition/RemoteAnimationAdapter
+            return true;
         } catch (Throwable unavailable) { /* A rejected binding retains the ordinary native launch. */ return false; }
     }
 
@@ -354,7 +548,7 @@ final class MiStepDesktopLaunchBridge {
         try {
             int uid = Binder.getCallingUid(), taskId = (Integer) args[0];
             String[] callers = context.getPackageManager().getPackagesForUid(uid);
-            if (callers == null || !Arrays.asList(callers).contains("com.miui.home")) return false;
+            if (!HomePackages.isHome(callers)) return false;
             Registry state;
             synchronized (MiStepDesktopLaunchBridge.class) { state = current; }
             if (state == null || !state.owner.isBinderAlive()) return false;
@@ -380,7 +574,9 @@ final class MiStepDesktopLaunchBridge {
                         || base == null || !base.getPackageName().equals(found.getString("package"))) return false;
             }
             // Broadcast outside WMS's global lock. Host rechecks scene, token and binding epoch.
-            return dispatch(context, state, found);
+            if (!dispatch(context, state, found)) return false;
+            abortCallerRemoteTransition(args);
+            return true;
         } catch (Throwable stale) { return false; }
     }
 
@@ -412,4 +608,71 @@ final class MiStepDesktopLaunchBridge {
             }
             return true;
     }
+
+    /** beta58：拦截 ATMS.startActivity 后，释放桌面注入的远程转场，防止底栏手势等孤儿回调卡死。 */
+    static void abortCallerRemoteTransition(Object[] args) {
+        boolean hyperAborted = false, remoteConsumed = false, legacyCancelled = false;
+        if (args == null) return;
+        for (Object arg : args) {
+            if (!(arg instanceof Bundle)) continue;
+            try {
+                Object opt;
+                try {
+                    Class<?> ao = Class.forName("android.app.ActivityOptions");
+                    java.lang.reflect.Method fm = ao.getDeclaredMethod("fromBundle", Bundle.class);
+                    fm.setAccessible(true); opt = fm.invoke(null, (Bundle) arg);
+                } catch (Throwable old) {
+                    try {
+                        Class<?> ao = Class.forName("android.app.ActivityOptions");
+                        java.lang.reflect.Constructor<?> cn = ao.getDeclaredConstructor(Bundle.class);
+                        cn.setAccessible(true); opt = cn.newInstance((Bundle) arg);
+                    } catch (Throwable ignored) { opt = null; }
+                }
+                if (opt == null) continue;
+                Object rt = null;
+                try { rt = XposedHelpers.callMethod(opt, "getRemoteTransition"); } catch (Throwable ignored) {}
+                if (rt != null) {
+                    try {
+                        Object hyper = XposedHelpers.callMethod(rt, "getHyperRemoteTransition");
+                        if (hyper != null) {
+                            try { XposedHelpers.callMethod(hyper, "onTransitionAbort", -1); hyperAborted = true; }
+                            catch (Throwable ignored) {}
+                        }
+                    } catch (Throwable ignored) {}
+                    try {
+                        Object ir = XposedHelpers.callMethod(rt, "getRemoteTransition");
+                        if (ir != null) {
+                            try { XposedHelpers.callMethod(ir, "onTransitionConsumed", new Binder(), Boolean.TRUE); remoteConsumed = true; }
+                            catch (Throwable ignored) {}
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                Object adapter = null;
+                try { adapter = XposedHelpers.callMethod(opt, "getRemoteAnimationAdapter"); } catch (Throwable ignored) {}
+                if (adapter != null) {
+                    try {
+                        Object runner = XposedHelpers.callMethod(adapter, "getRunner");
+                        if (runner != null) {
+                            try { XposedHelpers.callMethod(runner, "onAnimationCancelled", Boolean.FALSE); legacyCancelled = true; }
+                            catch (Throwable twoArg) {
+                                try { XposedHelpers.callMethod(runner, "onAnimationCancelled"); legacyCancelled = true; }
+                                catch (Throwable ignored) {}
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (hyperAborted || remoteConsumed || legacyCancelled) {
+            try {
+                String probe = "MiStepProbe: desktop launch bridge zoom aborted caller remote transition hyper="
+                        + hyperAborted + " remote=" + remoteConsumed + " legacy=" + legacyCancelled;
+                try {
+                    Class<?> xb = Class.forName("de.robv.android.xposed.XposedBridge");
+                    xb.getMethod("log", String.class).invoke(null, probe);
+                } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {}
+        }
+    }
+
 }

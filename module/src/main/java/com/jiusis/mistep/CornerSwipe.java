@@ -23,6 +23,11 @@ final class CornerSwipe {
     }
     boolean move(int pointer, int count, float x, float y, long time,
             int width, int height, int rotation) {
+        return move(pointer, count, x, y, time, width, height, rotation, true);
+    }
+
+    boolean move(int pointer, int count, float x, float y, long time,
+            int width, int height, int rotation, boolean mayClaim) {
         if (!candidate) return false;
         if (pointer != this.pointer || count != 1 || width != this.width
                 || height != this.height || rotation != this.rotation
@@ -38,11 +43,22 @@ final class CornerSwipe {
             reset();
             return false;
         }
-        if ((x - this.x) * sign < sweep) return false;
+        if (!mayClaim || (x - this.x) * sign < sweep) return false;
         reset();
         return true;
     }
     boolean isCandidate() { return candidate; }
+
+    boolean isInwardPanelMove(int pointer, int count, float x, float y,
+            long downTime, long eventTime, int slop) {
+        if (!candidate || sign != -1 || count != 1 || pointer != this.pointer
+                || downTime != time || eventTime < time || eventTime - time > 500 || slop <= 0)
+            return false;
+        float inward = this.x - x;
+        float drift = Math.abs(y - this.y);
+        return inward >= slop && drift < slop && inward >= 2f * drift;
+    }
+
     void reset() { candidate = false; }
     /** 起始角：1=左角，-1=右角（用于决定打开一步时主区在哪边）。 */
     int sign() { return sign; }

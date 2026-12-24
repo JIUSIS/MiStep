@@ -19,7 +19,7 @@ public final class TopAdmissionRegression {
  static int checks;static void check(boolean v,String why){checks++;if(!v)throw new AssertionError(why);}
  static class Slot {int index;boolean occupied;Slot(int i){index=i;}}
  static class Task {int id=42;Object token=new Binder();}
- static class TopCandidate {Task task=new Task();TopTaskState.Key key=new TopTaskState.Key(42,0,"token");Slot source;}
+ static class TopCandidate {Task task=new Task();TopTaskState.Key key=new TopTaskState.Key(42,0,task.token);Slot source;}
  static class Pane {boolean occupied;void occupied(boolean v){occupied=v;}void message(String s){}}
  static class Root {void requestLayout(){}}
  Root root=new Root();Pane topTaskPane=new Pane();Object promotion,cellMotion,topRoll=new Object();

@@ -52,6 +52,35 @@ public class SettingsRegression {
   check(old.withKeepOnLock(true).withVisible(3,false).withSwapMode(0).withEntryGesture(1).keepOnLock,"all other choices preserve lock preference");
   check(!WorkspaceSettingsStore.decode(new Bundle()).keepOnLock,"old provider snapshot defaults to exit");
   check(WorkspaceSettingsStore.write(c,old),"lock option can be disabled");
+  check(old.crossAppDrag&&WorkspaceSettingsStore.decode(new Bundle()).crossAppDrag,
+        "existing installs with no saved drag choice use the enabled feature");
+  WorkspaceOptions drag=old.withCrossAppDrag(true).withKeepOnLock(true).withScrollSideTasks(true)
+       .withVisible(3,false).withSwapMode(0).withEntryGesture(0);
+  check(WorkspaceSettingsStore.write(c,drag),"cross-app drag choice saves independently");
+  WorkspaceOptions restoredDrag=WorkspaceSettingsStore.decode(
+       WorkspaceSettingsStore.bundle(WorkspaceSettingsStore.read(c)));
+  check(restoredDrag.crossAppDrag&&restoredDrag.keepOnLock&&restoredDrag.scrollSideTasks,
+        "new option survives workspace choices, preferences and the provider snapshot");
+  check(WorkspaceSettingsStore.write(c,old.withCrossAppDrag(false)),"can turn cross-app drag back off");
+  check(!WorkspaceSettingsStore.decode(WorkspaceSettingsStore.bundle(WorkspaceSettingsStore.read(c))).crossAppDrag,
+        "an explicit off choice survives the enabled default");
+  check(old.launcherAction==WorkspaceOptions.LAUNCHER_OPEN_WORKSPACE&&old.showSettingsEntry,
+        "existing installs default to workspace launch and visible Settings entry");
+  check(WorkspaceSettingsStore.decode(new Bundle()).launcherAction==WorkspaceOptions.LAUNCHER_OPEN_WORKSPACE
+        &&WorkspaceSettingsStore.decode(new Bundle()).showSettingsEntry,
+        "old provider snapshot retains launcher and Settings entry defaults");
+  WorkspaceOptions entryCustom=old.withLauncherAction(WorkspaceOptions.LAUNCHER_OPEN_SETTINGS)
+        .withShowSettingsEntry(false);
+  check(WorkspaceSettingsStore.write(c,entryCustom),"launcher action and Settings entry toggle persist");
+  WorkspaceOptions entrySnapshot=WorkspaceSettingsStore.decode(
+        WorkspaceSettingsStore.bundle(WorkspaceSettingsStore.read(c)));
+  check(entrySnapshot.launcherAction==WorkspaceOptions.LAUNCHER_OPEN_SETTINGS&&!entrySnapshot.showSettingsEntry,
+        "launcher action and Settings entry survive preferences and provider snapshot");
+  check(entrySnapshot.withVisible(4,false).withSwapMode(0).withKeepOnLock(true).launcherAction
+        ==WorkspaceOptions.LAUNCHER_OPEN_SETTINGS
+        &&!entrySnapshot.withVisible(4,false).withSwapMode(0).withKeepOnLock(true).showSettingsEntry,
+        "unrelated edits preserve launcher action and Settings entry");
+  check(WorkspaceSettingsStore.write(c,old),"launcher action and Settings entry restore cleanly");
   c.resolver.notifications=0;
   WorkspaceOptions bottom=old.withEntryGesture(1);
   check(!WorkspaceSettingsStore.write(c,bottom),"visible line cannot enable bottom");
@@ -73,6 +102,30 @@ public class SettingsRegression {
   Settings.Global.hidden=1;Settings.Global.fail=true;
   check(!WorkspaceSettingsStore.write(c,bottom),"failed system read does not enable");
   Settings.Global.fail=false;
+  WorkspaceOptions baseOptions=WorkspaceSettingsStore.read(c);
+  check(!baseOptions.quickAppOpenInSide&&!WorkspaceOptions.DEFAULT.quickAppOpenInSide,
+        "quick app side defaults to false for old installs");
+  check(!WorkspaceSettingsStore.decode(new Bundle()).quickAppOpenInSide,
+        "old provider snapshot defaults quick app side to false");
+  WorkspaceOptions quickOn=baseOptions.withQuickAppOpenInSide(true);
+  check(quickOn.quickAppOpenInSide&&!baseOptions.quickAppOpenInSide,"withQuickAppOpenInSide toggles only the new flag");
+  c.resolver.notifications=0;
+  check(WorkspaceSettingsStore.write(c,quickOn),"quick app side choice saves");
+  check(c.resolver.notifications==1,"quick app side change notifies live host");
+  check(WorkspaceSettingsStore.read(c).quickAppOpenInSide,"quick app side reads back true");
+  Bundle quickBundle=WorkspaceSettingsStore.bundle(WorkspaceSettingsStore.read(c));
+  check(quickBundle.getBoolean("quick_app_open_in_side",false),"bundle carries quick_app_open_in_side key");
+  check(WorkspaceSettingsStore.decode(quickBundle).quickAppOpenInSide,"quick app side survives provider snapshot");
+  WorkspaceOptions quickKept=WorkspaceSettingsStore.read(c).withVisible(4,false).withSwapMode(1)
+        .withKeepOnLock(true).withScrollSideTasks(true).withCrossAppDrag(false)
+        .withLauncherAction(1).withEntryGesture(0).withShowSettingsEntry(false);
+  check(quickKept.quickAppOpenInSide,"other option edits preserve quick app side");
+  check(quickOn.equals(quickOn)&&quickOn.hashCode()==quickOn.hashCode()&&!quickOn.equals(baseOptions),
+        "equals/hashCode include quickAppOpenInSide");
+  check(!quickOn.withQuickAppOpenInSide(false).equals(quickOn),"toggled option is not equal");
+  check(WorkspaceSettingsStore.write(c,quickOn.withQuickAppOpenInSide(false)),"quick app side can be turned back off");
+  check(!WorkspaceSettingsStore.read(c).quickAppOpenInSide,"quick app side explicit off persists");
+  check(WorkspaceSettingsStore.write(c,baseOptions),"restore base options before failure checks");
   c.prefs.commit=false;
   int notifications=c.resolver.notifications;
   check(!WorkspaceSettingsStore.write(c,bottom),"commit failure is reported");

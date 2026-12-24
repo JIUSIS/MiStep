@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.res.Resources;
 import android.graphics.drawable.Drawable;
+import android.os.Bundle;
 import android.view.View;
 import android.widget.ImageView;
 import android.widget.Toast;
@@ -30,9 +31,18 @@ final class SystemSettingsEntry {
                     try {
                         @SuppressWarnings("unchecked") List<Object> rows = (List<Object>) param.args[0];
                         if (rows == null) return;
+                        Activity activity = (Activity) param.thisObject;
+                        // 按用户设置动态控制首页注入：关闭时主动移除已有条目，开启或读取失败时保留入口。
+                        if (!isEntryEnabled(activity)) {
+                            for (int i = rows.size() - 1; i >= 0; i--) {
+                                if (XposedHelpers.getLongField(rows.get(i), "id") == ID) {
+                                    rows.remove(i);
+                                }
+                            }
+                            return;
+                        }
                         for (Object row : rows)
                             if (XposedHelpers.getLongField(row, "id") == ID) return;
-                        Activity activity = (Activity) param.thisObject;
                         Object entry = XposedHelpers.newInstance(header);
                         XposedHelpers.setLongField(entry, "id", ID);
                         XposedHelpers.setObjectField(entry, "key", "mistep_settings");
@@ -42,8 +52,11 @@ final class SystemSettingsEntry {
                         int icon = activity.getResources().getIdentifier(
                                 "ic_my_device", "drawable", "com.android.settings");
                         XposedHelpers.setIntField(entry, "iconRes", icon);
-                        // A separate native card immediately after the device card.
-                        XposedHelpers.setIntField(entry, "groupId", (int) ID);
+                        // 旧版原生 Header 没有独立分组字段，仍可插入普通设置行。
+                        try {
+                            XposedHelpers.setIntField(entry, "groupId", (int) ID);
+                        } catch (NoSuchFieldError ignored) {
+                        }
                         int device = activity.getResources().getIdentifier("my_device", "id", "com.android.settings");
                         int position = rows.size();
                         for (int i = 0; i < rows.size(); i++) {
@@ -109,6 +122,18 @@ final class SystemSettingsEntry {
             });
         } catch (Throwable error) {
             XposedBridge.log("[Mi Step] Settings entry icon hook unavailable: " + error);
+        }
+    }
+
+    private static boolean isEntryEnabled(Activity activity) {
+        try {
+            Bundle snapshot = activity.getContentResolver().call(
+                    WorkspaceSettingsStore.URI, WorkspaceSettingsStore.READ, null, null);
+            if (snapshot == null) return EntryPortalPolicy.shouldShowSettingsEntry(true, false);
+            return EntryPortalPolicy.shouldShowSettingsEntry(
+                    WorkspaceSettingsStore.decode(snapshot).showSettingsEntry, true);
+        } catch (Throwable unavailable) {
+            return EntryPortalPolicy.shouldShowSettingsEntry(true, false);
         }
     }
 

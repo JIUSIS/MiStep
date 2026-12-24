@@ -53,8 +53,7 @@ final class QuickAppPicker {
         if (old != null) try { old.dismiss(); } catch (RuntimeException ignored) {}
     }
 
-    void show(Context base, List<QuickApp> available, Bitmap wallpaper, int screenWidth,
-            int screenHeight, Runnable changed) {
+    void show(Context base, List<QuickApp> available, Runnable changed) {
         if (dialog != null || available.isEmpty()) return;
         final int user = QuickAppPins.user();
         final LinkedHashSet<String> chosen;
@@ -63,45 +62,27 @@ final class QuickAppPicker {
             Toast.makeText(base, "无法读取快捷应用配置", Toast.LENGTH_SHORT).show();
             return;
         }
-        Context windowContext = base.createDisplayContext(base.getDisplay()).createWindowContext(WINDOW_TYPE, null);
-        Context context = new ContextThemeWrapper(windowContext, HyperOsStyle.dark(base)
-                ? android.R.style.Theme_Material_Dialog_NoActionBar
-                : android.R.style.Theme_Material_Light_Dialog_NoActionBar);
-        Dialog next = new Dialog(context);
-        next.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        next.setCanceledOnTouchOutside(true);
-        GlassPanel panel = new GlassPanel(context, wallpaper, screenWidth, screenHeight);
+        Dialog next = MiStepCenteredPopup.create(base, "MiStepQuickAppPicker");
+        Context context = next.getContext();
+        LinearLayout panel = MiStepCenteredPopup.panel(context);
+        panel.setFocusableInTouchMode(true);
         LinearLayout header = new LinearLayout(context);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.addView(label(context, "自定义快捷应用", 21, true), new LinearLayout.LayoutParams(0, dp(context, 42), 1));
-        TextView close = label(context, "×", 25, false);
-        close.setGravity(Gravity.CENTER);
+        header.addView(MiStepCenteredPopup.title(context, "自定义快捷应用"),
+                new LinearLayout.LayoutParams(0, -2, 1));
+        MiStepIconButton close = new MiStepIconButton(context, MiStepIconButton.CLOSE, "关闭，不保存");
         close.setContentDescription("关闭，不保存");
         close.setBackground(HyperOsStyle.glassButton(context, 20, false));
         close.setOnClickListener(view -> next.dismiss());
         header.addView(close, new LinearLayout.LayoutParams(dp(context, 40), dp(context, 40)));
-        panel.addView(header, new LinearLayout.LayoutParams(-1, dp(context, 46)));
-        TextView description = label(context, "按选择顺序，固定在应用栏最前", 12, false);
-        description.setTextColor(HyperOsStyle.textSecondary(context));
-        panel.addView(description, new LinearLayout.LayoutParams(-1, dp(context, 30)));
+        panel.addView(header, new LinearLayout.LayoutParams(-1, -2));
 
-        LinearLayout searchBox = new LinearLayout(context);
-        searchBox.setGravity(Gravity.CENTER_VERTICAL);
-        searchBox.setPadding(dp(context, 14), 0, dp(context, 8), 0);
+        SearchField searchBox = new SearchField(context);
         searchBox.setBackground(HyperOsStyle.glassPill(context, 16));
-        searchBox.addView(new SearchIcon(context), new LinearLayout.LayoutParams(dp(context, 20), dp(context, 20)));
-        EditText search = new EditText(context);
-        search.setSingleLine(true);
-        search.setTextSize(15);
-        search.setTextColor(HyperOsStyle.textPrimary(context));
-        search.setHintTextColor(HyperOsStyle.textSecondary(context));
-        search.setBackground(null);
-        search.setPadding(dp(context, 10), 0, 0, 0);
-        search.setHint("搜索应用");
-        search.setContentDescription("搜索快捷应用");
-        search.setSelectAllOnFocus(true);
-        searchBox.addView(search, new LinearLayout.LayoutParams(0, -1, 1));
-        panel.addView(searchBox, new LinearLayout.LayoutParams(-1, dp(context, 46)));
+        EditText search = searchBox.input;
+        LinearLayout.LayoutParams searchBounds = new LinearLayout.LayoutParams(-1, dp(context, 46));
+        searchBounds.topMargin = dp(context, 12);
+        panel.addView(searchBox, searchBounds);
         LinearLayout listHeader = new LinearLayout(context);
         listHeader.setGravity(Gravity.CENTER_VERTICAL);
         TextView allTitle = label(context, "全部应用", 12, true);
@@ -167,13 +148,11 @@ final class QuickAppPicker {
 
         LinearLayout footer = new LinearLayout(context);
         footer.setGravity(Gravity.CENTER_VERTICAL);
-        TextView cancel = label(context, "取消", 15, true);
-        cancel.setGravity(Gravity.CENTER);
+        TextView cancel = actionLabel(context, "取消", 15, true, 18);
         cancel.setBackground(HyperOsStyle.glassButton(context, 18, false));
         cancel.setOnClickListener(view -> next.dismiss());
         footer.addView(cancel, new LinearLayout.LayoutParams(0, -1, 1));
-        TextView done = label(context, "完成", 15, true);
-        done.setGravity(Gravity.CENTER);
+        TextView done = actionLabel(context, "完成", 15, true, 18);
         done.setTextColor(Color.WHITE);
         done.setBackground(button(context, BLUE, 18));
         LinearLayout.LayoutParams doneBounds = new LinearLayout.LayoutParams(0, -1, 1.5f);
@@ -193,14 +172,6 @@ final class QuickAppPicker {
         next.setContentView(panel);
         Window window = next.getWindow();
         if (window == null) return;
-        window.setType(WINDOW_TYPE);
-        window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-        WindowManager.LayoutParams params = window.getAttributes();
-        params.setTitle("MiStepQuickAppPicker");
-        params.dimAmount = .28f;
-        HostWindowPolicy.configure(params);
-        window.setAttributes(params);
-        window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
                 | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         next.setOnDismissListener(ignored -> {
@@ -208,15 +179,11 @@ final class QuickAppPicker {
             panel.animate().cancel();
         });
         try {
-            next.show();
+            MiStepCenteredPopup.show(next, MiStepCenteredPopup.width(context, 420),
+                    MiStepCenteredPopup.height(context, 620));
             dialog = next;
             content = panel;
-            window.setLayout(Math.min(dp(context, 420), base.getResources().getDisplayMetrics().widthPixels
-                    - dp(context, 32)), -2);
-            panel.setAlpha(0f);
-            panel.setScaleX(.97f);
-            panel.setScaleY(.97f);
-            panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(180L).start();
+            MiStepCenteredPopup.animateOpen(panel);
         } catch (Throwable unavailable) {
             try { next.dismiss(); } catch (RuntimeException ignored) {}
             close();
@@ -227,10 +194,18 @@ final class QuickAppPicker {
 
     private static TextView label(Context context, String text, int size, boolean medium) {
         TextView view = new TextView(context);
+        view.setGravity(Gravity.CENTER_VERTICAL);
+        return configureLabel(view, text, size, medium);
+    }
+
+    private static TextView actionLabel(Context context, String text, int size, boolean medium, float radius) {
+        return configureLabel(new CapsuleLabel(context, radius, 4f), text, size, medium);
+    }
+
+    private static TextView configureLabel(TextView view, String text, int size, boolean medium) {
         view.setText(text);
         view.setTextSize(size);
-        view.setTextColor(HyperOsStyle.textPrimary(context));
-        view.setGravity(Gravity.CENTER_VERTICAL);
+        view.setTextColor(HyperOsStyle.textPrimary(view.getContext()));
         if (medium) view.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         return view;
     }
@@ -242,41 +217,6 @@ final class QuickAppPicker {
     }
     private static int dp(Context context, float value) {
         return Math.round(value * context.getResources().getDisplayMetrics().density);
-    }
-
-    private static final class GlassPanel extends LinearLayout {
-        private final WallpaperCropDrawable wallpaper;
-        private final int desiredHeight;
-        private final int[] location = new int[2];
-        GlassPanel(Context context, Bitmap bitmap, int width, int height) {
-            super(context);
-            setOrientation(VERTICAL);
-            int padding = dp(context, 20);
-            setPadding(padding, padding, padding, padding);
-            desiredHeight = Math.min(dp(context, 620), Math.round(context.getResources().getDisplayMetrics().heightPixels * .72f));
-            wallpaper = bitmap == null || bitmap.isRecycled() ? null
-                    : new WallpaperCropDrawable(bitmap, width, height, 0, 0, HyperOsStyle.topWallpaperTint(context));
-            Drawable sheet = HyperOsStyle.glassSheet(context, 28);
-            sheet.setAlpha(140);
-            setBackground(new LayerDrawable(new Drawable[]{wallpaper == null ? HyperOsStyle.topBackground(context) : wallpaper,
-                    HyperOsStyle.topWallpaperWash(context), sheet}));
-            setOutlineProvider(new ViewOutlineProvider() {
-                public void getOutline(View view, Outline outline) {
-                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(context, 28));
-                }
-            });
-            setClipToOutline(true);
-            setFocusableInTouchMode(true);
-        }
-        @Override protected void onMeasure(int width, int height) {
-            int limit = MeasureSpec.getMode(height) == MeasureSpec.UNSPECIFIED ? desiredHeight : MeasureSpec.getSize(height);
-            super.onMeasure(width, MeasureSpec.makeMeasureSpec(Math.min(desiredHeight, limit), MeasureSpec.EXACTLY));
-        }
-        @Override public void draw(Canvas canvas) {
-            if (wallpaper == null) { super.draw(canvas); return; }
-            getLocationOnScreen(location);
-            wallpaper.withScreenOrigin(location[0], location[1], () -> super.draw(canvas));
-        }
     }
 
     private static final class AppRow extends LinearLayout {
@@ -308,8 +248,7 @@ final class QuickAppPicker {
             Drawable.ConstantState state = app.icon == null ? null : app.icon.getConstantState();
             icon.setImageDrawable(state == null ? app.icon : state.newDrawable().mutate());
             name.setText(app.label);
-            mark.order = order;
-            mark.invalidate();
+            mark.setOrder(order);
             setBackground(button(getContext(), checked ? 0x18347ff4
                     : HyperOsStyle.dark(getContext()) ? 0x16777777 : 0x12777777, 17));
             setContentDescription(app.label + (checked ? "，已固定，第" + order + "位" : "，未固定"));
@@ -323,7 +262,16 @@ final class QuickAppPicker {
     }
     private static final class SelectionMark extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        int order;
+        private final android.graphics.Rect textInk = new android.graphics.Rect();
+        private final Typeface typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL);
+        private String orderText;
+        private int order;
+        void setOrder(int next) {
+            if (order == next) return;
+            order = next;
+            orderText = next > 0 ? Integer.toString(next) : null;
+            invalidate();
+        }
         SelectionMark(Context context) { super(context); }
         @Override protected void onDraw(Canvas canvas) {
             float center = getWidth() / 2f;
@@ -335,24 +283,60 @@ final class QuickAppPicker {
             if (order > 0) {
                 paint.setStyle(Paint.Style.FILL);
                 paint.setColor(Color.WHITE);
-                paint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-                paint.setTextAlign(Paint.Align.CENTER);
+                paint.setTypeface(typeface);
                 paint.setTextSize(12 * getResources().getDisplayMetrics().scaledDensity);
-                canvas.drawText(String.valueOf(order), center, (getHeight() - paint.ascent() - paint.descent()) / 2f, paint);
+                CapsuleLabel.drawInk(canvas, orderText, center, getHeight() * .5f, paint, textInk);
             }
         }
     }
-    private static final class SearchIcon extends View {
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        SearchIcon(Context context) { super(context); setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO); }
+    private static final class SearchField extends FrameLayout {
+        private final MiStepControlsIcon icon = new MiStepControlsIcon(MiStepControlsIcon.SEARCH);
+        private final android.graphics.Rect referenceInk = new android.graphics.Rect();
+        private final EditText input;
+        private float iconOffset, iconSize;
+
+        SearchField(Context context) {
+            super(context);
+            setWillNotDraw(false);
+            input = new EditText(context);
+            input.setSingleLine(true);
+            input.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            input.setIncludeFontPadding(false);
+            input.setTextSize(15);
+            input.setTextColor(HyperOsStyle.textPrimary(context));
+            input.setHintTextColor(HyperOsStyle.textSecondary(context));
+            input.setBackground(null);
+            input.setHint("搜索应用");
+            input.setContentDescription("搜索快捷应用");
+            input.setSelectAllOnFocus(true);
+            addView(input, new FrameLayout.LayoutParams(-1, -1));
+        }
+
+        @Override protected void onMeasure(int w, int h) {
+            int width = MeasureSpec.getSize(w), height = MeasureSpec.getSize(h);
+            Paint text = input.getPaint();
+            CharSequence reference = input.getHint();
+            text.getTextBounds(reference, 0, reference.length(), referenceInk);
+            float density = getResources().getDisplayMetrics().density;
+            iconSize = Math.min(height * .5f, 20f * density);
+            float halfInk = icon.inkWidth(iconSize) * .5f;
+            float band = Math.max(icon.inkHeight(iconSize), text.descent() - text.ascent()) * .5f;
+            float inset = CapsuleContent.inset(width, height, 16f * density, 9f * density, band);
+            float gap = CapsuleContent.gap(density, referenceInk.height());
+            iconOffset = inset + halfInk;
+            int start = (int) Math.ceil(iconOffset + halfInk + gap);
+            int end = (int) Math.ceil(inset);
+            input.setPaddingRelative(Math.min(start, width / 2), 0, Math.min(end, width / 4), 0);
+            super.onMeasure(w, h);
+        }
+
         @Override protected void onDraw(Canvas canvas) {
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(dp(getContext(), 1.6f));
-            paint.setStrokeCap(Paint.Cap.ROUND);
-            paint.setColor(HyperOsStyle.textSecondary(getContext()));
-            float unit = getWidth() / 20f;
-            canvas.drawCircle(unit * 8, unit * 8, unit * 5.5f, paint);
-            canvas.drawLine(unit * 12, unit * 12, unit * 17, unit * 17, paint);
+            boolean rtl = input.getLayoutDirection() == LAYOUT_DIRECTION_RTL;
+            float centerY = input.getBaseline() + (referenceInk.top + referenceInk.bottom) * .5f;
+            float halfInk = icon.inkHeight(iconSize) * .5f;
+            centerY = CapsuleContent.fitCenter(centerY, 0f, getHeight(), halfInk);
+            icon.drawAt(canvas, rtl ? getWidth() - iconOffset : iconOffset, centerY,
+                    iconSize, HyperOsStyle.textSecondary(getContext()), false);
         }
     }
 }

@@ -9,8 +9,7 @@ final class NativeFreeformPolicy {
                     && java.util.Arrays.asList(packages).contains("com.android.systemui")
                     ? "native-freeform" : null;
         if ("[Gesture Monitor] swipe-up".equals(name))
-            return packages != null && java.util.Arrays.asList(packages).contains("com.miui.home")
-                    ? "swipe-up" : null;
+            return HomePackages.isHome(packages) ? "swipe-up" : null;
         if ("[Gesture Monitor] miui-gesture".equals(name)
                 || "[Gesture Monitor] edge-swipe".equals(name)) return "return";
         return null;

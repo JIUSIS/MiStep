@@ -22,7 +22,7 @@ public final class LiveSwapSessionTest {
         Consumer<Double> frame;
         Runnable end;
         int starts, cancels, aborts;
-        boolean failPaint, holdAwait, noPendingAbort;
+        boolean failPaint, holdAwait, noPendingAbort, failCommitWatch;
         Consumer<Boolean> awaited;
         final List<Tx> owned = new ArrayList<>();
         @Override public void assertShellThread() {}
@@ -42,7 +42,10 @@ public final class LiveSwapSessionTest {
             tx.committed();
         }
         @Override public void close(Object transaction) { ((Tx) transaction).closed = true; }
-        @Override public void committed(Object transaction, Runnable completion) { ((Tx) transaction).commit = completion; }
+        @Override public void committed(Object transaction, Runnable completion) {
+            if (failCommitWatch) throw new IllegalStateException("commit listener registration failed");
+            ((Tx) transaction).commit = completion;
+        }
         @Override public void await(BooleanSupplier condition, long timeout, Consumer<Boolean> completion) {
             if (holdAwait || !condition.getAsBoolean()) awaited = completion; else completion.accept(true);
         }
@@ -223,6 +226,46 @@ public final class LiveSwapSessionTest {
                 "late Ready after timeout escaped to a competing default animator");
         check(cancelTimeout.callbacks == 1 && cancelTimeout.scene.completions == 1,
                 "late Ready repeated completion or stranded native finish");
+        check(cancelTimeout.finish.ownership == 0 && !cancelTimeout.start.applied,
+                "late Ready rewrote unconfirmed task roles");
+
+        Fixture earlyReadyTimeout = new Fixture(); earlyReadyTimeout.backend.holdAwait = true;
+        earlyReadyTimeout.session.start(new Object()); earlyReadyTimeout.session.cancel();
+        check(earlyReadyTimeout.backend.handler.start("ours", new Object(), earlyReadyTimeout.start,
+                earlyReadyTimeout.finish, wct -> {
+                    check(wct == null, "unconfirmed cancellation submitted a WCT");
+                    earlyReadyTimeout.callbacks++;
+                }), "early Ready was not claimed");
+        earlyReadyTimeout.backend.awaited.accept(false);
+        check(earlyReadyTimeout.callbacks == 1 && earlyReadyTimeout.scene.completions == 0,
+                "inverse timeout stranded the claimed finish or skipped its commit gate");
+        check(earlyReadyTimeout.scene.finishes == 0 && earlyReadyTimeout.finish.ownership == 0,
+                "inverse timeout restored roles without confirmation");
+        earlyReadyTimeout.finish.committed();
+        check(earlyReadyTimeout.scene.completions == 1
+                && earlyReadyTimeout.scene.finalState == MiStepLiveSwapSession.State.FAILED,
+                "failed transition did not settle after Shell committed");
+        check(!earlyReadyTimeout.backend.handler.start("ours", new Object(), earlyReadyTimeout.start,
+                earlyReadyTimeout.finish, wct -> earlyReadyTimeout.callbacks++),
+                "duplicate Ready reclaimed a released transition");
+
+        Fixture consumedTimeout = new Fixture(); consumedTimeout.backend.holdAwait = true;
+        consumedTimeout.session.start(new Object()); consumedTimeout.session.cancel();
+        consumedTimeout.backend.handler.start("ours", new Object(), consumedTimeout.start,
+                consumedTimeout.finish, wct -> consumedTimeout.callbacks++);
+        consumedTimeout.backend.handler.consumed("ours", true, new Tx());
+        consumedTimeout.backend.awaited.accept(false);
+        check(consumedTimeout.callbacks == 0 && consumedTimeout.scene.completions == 1,
+                "cancel timeout finished a transition already consumed by Shell");
+        check(!consumedTimeout.backend.handler.start("ours", new Object(), consumedTimeout.start,
+                consumedTimeout.finish, wct -> consumedTimeout.callbacks++),
+                "late Ready reclaimed a consumed transition");
+
+        Fixture watchRejected = new Fixture(); watchRejected.backend.failCommitWatch = true;
+        watchRejected.begin(); watchRejected.backend.end.run();
+        check(watchRejected.callbacks == 1 && watchRejected.scene.completions == 1
+                && watchRejected.scene.finalError != null, "commit-watch error withheld Shell finish");
+
         Fixture legacyCancel = new Fixture(); legacyCancel.backend.noPendingAbort = true;
         legacyCancel.session.start(new Object()); legacyCancel.session.cancel();
         check(legacyCancel.backend.aborts == 0 && legacyCancel.scene.completions == 0,

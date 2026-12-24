@@ -43,7 +43,9 @@ files = {
         public void failWrite(FileOutputStream s){} }''',
     'com/jiusis/mistep/MiStepHost.java': r'''package com.jiusis.mistep;
 import java.util.*;
+import java.util.function.Consumer;
 public class MiStepHost {
+static void onNavigationTouch(Object e){}
  static int checks;
  static void check(boolean ok,String m){checks++;if(!ok)throw new AssertionError(m);}
  static class View {static final int VISIBLE=0;int layouts;void requestLayout(){layouts++;}
@@ -52,8 +54,11 @@ public class MiStepHost {
   static class LayoutParams {static final int FLAG_NOT_TOUCHABLE=16;float alpha=.8f;int flags=64;}
   int updates;boolean fail;void updateViewLayout(View root,LayoutParams params){
    if(fail)throw new IllegalStateException("window failure");
-   if(sInstance.keyguardWindowHidden&&params.alpha>0&&!sInstance.retainedWindowPrepared)
-    check(sInstance.restoredSurfaces&&sInstance.workspaceAlpha==1f&&sInstance.zoomed&&".75 620 0".equals(sInstance.lastCommand),"steady geometry published before retained window reveal");
+   if(sInstance.keyguardWindowHidden&&params.alpha>0){
+    check(sInstance.restoredSurfaces&&sInstance.workspaceAlpha==1f&&sInstance.zoomed,"real surfaces restored before retained window reveal");
+    String expected=sInstance.retainedWindowPrepared?"1 0 0":".75 620 0";
+    check(expected.equals(sInstance.lastCommand),"warm reveal leaves geometry to WMS, cold reveal publishes geometry first");
+   }
    updates++;}}
  static class Context {java.io.File files;Context(java.io.File f){files=f;}java.io.File getFilesDir(){return files;}}
  static class Queue {List<Runnable> tasks=new ArrayList<>();void post(Runnable r){tasks.add(r);}
@@ -68,15 +73,31 @@ public class MiStepHost {
  static class MiStepLayout {float mainScale=.75f,mainOffsetX,mainOffsetY=620;}
  MiStepLayout layout=new MiStepLayout();
  static class MiStepClipboard {static MiStepClipboard get(Context c){return new MiStepClipboard();}void close(){}}
+ static class MiStepCropPanel {static void dismiss(){}}
  static class MiStepSwapTrace {void close(){}}
  static class NativeLandscapePolicy {static boolean shouldRestoreFromHome(boolean a,boolean b,String c){return false;}}
  static class SystemClock {static long uptimeMillis(){return 100;}}
  static class MiStepNativeRecents {static boolean show(){return false;}}
  static class DeviceProfile {static boolean isTablet(Context c){return false;}}
  static class StatusBar {void restore(){}}
- static class Slot {int taskId;Object token=new Object(),controller=new Object();boolean occupied=true,parked,promoting;}
- static class LiveTask {LiveTask(Slot s){}}
- static final int ACTIVE=0,SUSPENDING=1,SUSPENDED=2,RESUMING=3,SLOT_COUNT=6;
+ static class Promotion {boolean externalLaunch;}
+ Promotion promotion;
+ static class ContentDrag {int closes;void close(){closes++;}}
+ ContentDrag contentDrag=new ContentDrag();
+ ContentDrag portalSource=new ContentDrag();
+  void cancelAllSideLaunchPops(){}
+ void cancelSideLaunchPop(Slot slot,boolean restoreSurface){}
+ void beginSideLaunchPopBackdrop(Slot slot){}
+void releaseSideScrollCancelled(){}
+static class Slot {boolean launchPopPending;boolean launchPopDeferCompact;long launchPopGeneration;Object launchPopAnimator;float launchPopFactor=1f;float launchPopAlpha=1f;Object launchPopBackdrop;Object launchPopLease;int taskId;long taskEpoch;Object token=new Object(),controller=new Object();boolean occupied=true,parked,promoting;}
+ static class LiveTask {int id;Object token;LiveTask(Slot s){id=s.taskId;token=s.token;}}
+ static class TopTaskState {static class Key {int taskId;Object token;}Key owner(){return null;}}
+ TopTaskState topTaskState=new TopTaskState();
+ static final int ACTIVE=0,SUSPENDING=1,SUSPENDED=2,RESUMING=3,SLOT_COUNT=6,SLOT_TOP=5;
+ boolean fixedCellOutsideLayout(Slot s){return false;}
+ void clearSlot(Slot s){s.occupied=s.parked=false;}
+ void prepareTopViewport(TopTaskState.Key key,Runnable ready,Consumer<String> failed){throw new AssertionError("unexpected TOP restore");}
+ void revealRestoredTop(){throw new AssertionError("unexpected TOP reveal");}
  static MiStepHost sInstance;
  Queue main=new Queue();View root=new View(),topBar=new View();
  WindowManager wm=new WindowManager();WindowManager.LayoutParams lp=new WindowManager.LayoutParams();
@@ -84,9 +105,11 @@ public class MiStepHost {
  Slot[]slots=new Slot[SLOT_COUNT];StatusBar statusBar=new StatusBar();MiStepSwapTrace swapTrace;
  boolean screenOn=true,keyguardLocked,retainedForLock,keyguardWindowHidden,keyguardWindowNotTouchable,retainedOnExit;
  boolean restoredSurfaces,traceNextSwap,workspaceEntering,zoomed=true,suspendRequested,landscapeSuspended,mirror=true;
- float keyguardWindowAlpha,workspaceAlpha=1f;int keyguardResumeIndex=-1,scene=ACTIVE,suspends,entries,repairs,reasserts,adoptions,zooms;
+ float keyguardWindowAlpha,workspaceAlpha=1f;int keyguardResumeIndex=-1,scene=ACTIVE,suspends,entries,repairs,reasserts,adoptions,zooms,focusRequests;
  long sceneEpoch=7,workspaceGeneration,zoomAnimUntil;String lastCommand;Runnable entryReady;
  final MiStepNavigationPolicy.EmptyMainGesture emptyMainGesture=new MiStepNavigationPolicy.EmptyMainGesture();
+final MiStepNavigationPolicy.GestureHold gestureHold=new MiStepNavigationPolicy.GestureHold();
+boolean mainTaskPresent(){return false;}
  boolean emptyMainHomeFocused(){return false;} // Native Home focus has its separate production-method suite.
  android.animation.ValueAnimator workspaceAnimator;
  MiStepHost(java.io.File f){ctx=new Context(f);for(int i=0;i<SLOT_COUNT;i++){slots[i]=new Slot();slots[i].taskId=200+i;}sInstance=this;}
@@ -100,9 +123,11 @@ public class MiStepHost {
  void writeZoom(boolean value){writeZoomLine(value?".75 620 0":"1 0 0",100);}
  void broadcastZoom(String command,long at){lastCommand=command;zooms++;}
  void beginWorkspaceEntry(Runnable ready){entries++;entryReady=ready;}
- void refreshDisplayGeometry(){}void consumePendingMainSide(){}void setWorkspaceAlpha(float value){workspaceAlpha=value;}
+ void refreshDisplayGeometry(){}void consumePendingMainSide(){}void setWorkspaceAlpha(float value){workspaceAlpha=value;}void cancelMainSideSwitch(){}
+ int cubeResets;void resetWorkspaceCubeVisuals(){cubeResets++;}
  void collapseStatusBarPanels(){}void configureTabletTools(){}void requestCompaction(){}
  void refreshQuickApps(){}void finishPendingSuspend(){}void updateHint(Slot s){}
+ void preferMainAfterTopChange(){focusRequests++;}
  void restoreRetainedWorkspaceSurfaces(){
  check(!keyguardLocked&&keyguardWindowHidden&&retainedForLock,"real parents restored only after authentication and before reveal");restoredSurfaces=true;}
  void reassertSideTaskViews(String reason){reasserts++;}
@@ -114,6 +139,8 @@ public class MiStepHost {
   java.io.File f=new java.io.File(args[0]);
   MiStepHost h=fresh(f);off(h);
   check(h.suspends==1&&!h.retainedForLock,"default screen-off follows existing exit");
+  check(h.contentDrag.closes==1,"screen off revokes drag state before retention or exit");
+  check(h.portalSource.closes==1,"screen off revokes staged portal content");
   h=fresh(f);h.scene=SUSPENDED;h.workspaceOptions=WorkspaceOptions.DEFAULT.withKeepOnLock(true);off(h);
   check(!h.retainedForLock&&h.entries==0,"locking an exited workspace does not create a session");
   h=fresh(f);h.workspaceOptions=WorkspaceOptions.DEFAULT.withKeepOnLock(true);
@@ -149,6 +176,9 @@ public class MiStepHost {
   check(h.keyguardResumeIndex==3&&h.adoptions==0&&h.suspends==0,"in-flight restore pauses at exact next slot while locked");
   h.slots[3].parked=true;onScreenState(true);h.main.drain();
   check(h.adoptions==1&&h.scene==ACTIVE&&h.suspends==0&&h.entries==0,"unlock continues paused readoption once without entry animation");
+  h=fresh(f);h.workspaceOptions=WorkspaceOptions.DEFAULT.withKeepOnLock(true);
+  h.promotion=new Promotion();h.promotion.externalLaunch=true;off(h);
+  check(h.suspends==1&&!h.retainedForLock,"locking during Launcher handoff uses ordinary task return");
   h=fresh(f);h.workspaceOptions=WorkspaceOptions.DEFAULT.withKeepOnLock(true);h.scene=RESUMING;
   off(h);h.showResumingSession(h.sceneEpoch);check(h.retainedForLock&&h.keyguardResumeIndex==1&&h.entries==0,"late foreground read cannot discard locked restore");
   h=fresh(f);h.workspaceOptions=WorkspaceOptions.DEFAULT.withKeepOnLock(true);off(h);
@@ -159,6 +189,18 @@ public class MiStepHost {
   check(h.retainedForLock&&h.keyguardLocked&&!h.zoomed&&"1 0 0".equals(h.lastCommand),"failed reveal keeps privacy gate and native zoom for retry");
   h.wm.fail=false;onUserPresent();h.main.drain();
   check(!h.retainedForLock&&!h.keyguardLocked&&h.zoomed&&h.entries==0,"later unlock retries steady restoration without animation");
+  h=fresh(f);h.workspaceOptions=WorkspaceOptions.DEFAULT.withKeepOnLock(true);off(h);
+  h.retainedWindowPrepared=true;
+  int warmWrites=h.zooms;
+  onUserPresent();h.main.drain();
+  check(!h.retainedForLock&&!h.keyguardWindowHidden&&h.zooms==warmWrites+1
+    &&".75 620 0".equals(h.lastCommand),"warm unlock renews the public zoom state immediately after reveal");
+  onUserPresent();h.main.drain();
+  check(h.zooms==warmWrites+1&&h.entries==0,"duplicate warm unlock does not renew twice or animate");
+  off(h);h.retainedWindowPrepared=true;h.wm.fail=true;
+  onUserPresent();h.main.drain();
+  check(h.retainedForLock&&h.keyguardWindowHidden&&!h.zoomed&&"1 0 0".equals(h.lastCommand),
+    "failed warm reveal preserves lock state");
   h=fresh(f);h.workspaceOptions=WorkspaceOptions.DEFAULT.withKeepOnLock(true);off(h);
   MiStepEntryGuard.unlocked=false;onUserPresent();h.main.drain();
   check(!h.screenOn&&h.retainedForLock&&h.keyguardLocked&&h.lp.alpha==0&&!h.zoomed,"late user-present cannot reveal a non-interactive or locked screen");
@@ -179,6 +221,10 @@ public class MiStepHost {
   check(h.retainedForLock&&h.main.tasks.size()==1,"off-main native callback marshals to UI thread");
   Looper.current=Looper.MAIN;h.main.drain();
   check(!h.retainedForLock&&h.reasserts==1,"marshalled callback restores attached task once");
+  h=fresh(f);h.scene=RESUMING;h.completeWorkspaceResume(h.sceneEpoch,false);
+  check(h.focusRequests==1&&h.scene==ACTIVE,"completed resume requests main focus once");
+  h.completeWorkspaceResume(h.sceneEpoch,false);
+  check(h.focusRequests==1,"completed resume does not request focus again after activation");
   h=fresh(f);onNativeWake();check(h.reasserts==0&&h.entries==0,"native callbacks cannot open an exited session");
   System.out.println("production lock retention lifecycle checks="+checks+" passed");
  }
@@ -197,3 +243,4 @@ subprocess.run([str(jdk / 'javac.exe'), '-encoding', 'UTF-8', '--release', '17',
                 '-d', str(out), *paths], check=True)
 subprocess.run([str(jdk / 'java.exe'), '-cp', str(out), 'com.jiusis.mistep.MiStepHost',
                 str(out)], check=True)
+

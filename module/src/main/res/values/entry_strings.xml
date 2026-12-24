@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shortcut_open_workspace">进入 Mi Step</string>
+    <string name="shortcut_open_settings">Mi Step 设置</string>
+</resources>

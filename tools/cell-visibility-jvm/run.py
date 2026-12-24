@@ -21,7 +21,10 @@ public class CellVisibilityRegression {
  float workspaceAlpha=1f;Object cellMotion;Promotion promotion;boolean owns=true,sideScrolling;
  static class Promotion{boolean nativeSwap=true,cancelled;}
  static class View{float alpha;void setAlpha(float a){alpha=a;}}
- static class Slot{int index=1,sideRow=-1;boolean occupied,parked,promoting,launching,sideShown,sidePrepared;int taskId=42;Object taskToken=new Object();View view=new View();Object controller=new SurfaceControl();}
+  void cancelAllSideLaunchPops(){}
+ void cancelSideLaunchPop(Slot slot,boolean restoreSurface){}
+ void beginSideLaunchPopBackdrop(Slot slot){}
+static class Slot{boolean launchPopPending;boolean launchPopDeferCompact;long launchPopGeneration;Object launchPopAnimator;float launchPopFactor=1f;float launchPopAlpha=1f;Object launchPopBackdrop;Object launchPopLease;int index=1,sideRow=-1;boolean occupied,parked,promoting,launching,sideShown,sidePrepared;int taskId=42;Object taskToken=new Object();View view=new View();Object controller=new SurfaceControl();}
  Object getSurfaceField(Object c,String f){return c;}
  boolean controllerOwns(Slot s,int id,Object token){return owns;}
  static void closeSurfaceObject(Object o,String m){if(o!=null)XposedHelpers.callMethod(o,m);}

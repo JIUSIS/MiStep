@@ -266,6 +266,9 @@ public class MiStepHost {
  boolean applyWct(String what,Object wct){opacityWrites++;if(failOpacity)return false;
   appliedOrder=new java.util.ArrayList<>(((android.window.WindowContainerTransaction)wct).order);
   translucent=((android.window.WindowContainerTransaction)wct).translucent;return true;}
+ void roleWct(Object wct,String name,Object token,Object value,Object preferred){
+  try { XposedHelpers.callMethod(wct,name,token,value); } catch(Throwable ignored) {}
+ }
  void commitPreparation(){if(MiStepSyncPreparation.wct==null)return;
   if(applyWct("native-sync",MiStepSyncPreparation.wct))MiStepSyncPreparation.ready.run();
   else MiStepSyncPreparation.failed.accept(new IllegalStateException("sync failed"));}

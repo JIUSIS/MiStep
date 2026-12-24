@@ -102,7 +102,8 @@ final class MiStepTopSystemBars {
                 || !Integer.valueOf(1).equals(XposedHelpers.callMethod(task, "getWindowingMode"))
                 || !Integer.valueOf(1).equals(XposedHelpers.callMethod(task, "getActivityType"))
                 || XposedHelpers.callMethod(task, "getRootTask") != task
-                || Boolean.TRUE.equals(XposedHelpers.callMethod(task, "isForceTranslucent"))
+                || MiStepSideRoleChange.isSide(task)
+                || forceTranslucent(task)
                 || !Boolean.TRUE.equals(XposedHelpers.callMethod(task, "isVisible"))
                 || XposedHelpers.getObjectField(nativeController, "mCurrentTopTask") != task
                 || !Integer.valueOf(-1).equals(XposedHelpers.callMethod(nativeController, "getBarState"))
@@ -113,6 +114,11 @@ final class MiStepTopSystemBars {
         return focusedApp != null && focusedWindow != null
                 && XposedHelpers.callMethod(focusedApp, "getTask") == task
                 && XposedHelpers.callMethod(focusedWindow, "getTask") == task;
+    }
+
+    private boolean forceTranslucent(Object task) {
+        try { return Boolean.TRUE.equals(XposedHelpers.callMethod(task, "isForceTranslucent")); }
+        catch (Throwable ignored) { return false; }
     }
 
     void clear() { visits.clear(); controller.clear(); }

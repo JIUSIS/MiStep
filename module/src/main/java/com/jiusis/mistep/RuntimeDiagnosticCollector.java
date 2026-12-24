@@ -63,23 +63,22 @@ final class RuntimeDiagnosticCollector {
         return new RuntimeDiagnosticBundle.Part(name, status, scope, output.toString(), exit,
                 TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - begin));
     }
-    static RuntimeDiagnosticBundle collect(Context context, String description, java.util.List<RuntimeDiagnosticBundle.Part> recording) {
-        return collect(context, description, recording, java.util.List.of());
-    }
-    static RuntimeDiagnosticBundle collect(Context context, String description, java.util.List<RuntimeDiagnosticBundle.Part> recording, java.util.List<RuntimeDiagnosticBundle.Attachment> attachments) {
+    static RuntimeDiagnosticBundle collect(Context context, String description) {
         String now = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.ROOT).format(new Date());
         ArrayList<RuntimeDiagnosticBundle.Part> parts = new ArrayList<>();
         parts.add(new RuntimeDiagnosticBundle.Part("01-environment.txt", "OK", "版本/设备/设置/用户复现描述",
                 header(context), 0, 0));
-        if (recording != null) parts.addAll(recording);
         RuntimeDiagnosticBundle.Part root = command("02-root.txt", "Root UID/SELinux/命名空间可用性", "id -u; id; id -Z; getenforce", 25);
         boolean allowed = "OK".equals(root.status) && root.text.split("\n", 2)[0].trim().equals("0");
         if (!allowed && "OK".equals(root.status)) root = new RuntimeDiagnosticBundle.Part(root.name, "ROOT_UNAVAILABLE", root.scope, root.text, root.exit, root.duration);
         parts.add(root);
-        if(allowed)parts.add(command("02-identity-handshake.txt","受WRITE_SECURE_SETTINGS保护的只读身份同步；不打开工作区或输入追踪",
-                "am broadcast --user 0 -a com.jiusis.mistep.DEBUG -p com.android.systemui --es diagnosticRequest "
-                        + java.util.UUID.randomUUID().toString().replace("-","")
-                        + " --ez diagnosticStart false --es diagnosticBootId \"$(cat /proc/sys/kernel/random/boot_id)\"\nsleep 1",7));
+        if (allowed) {
+            RuntimeSystemTrace.discardPrevious(context);
+            parts.add(command("02-identity-handshake.txt","受WRITE_SECURE_SETTINGS保护的只读身份同步；不打开工作区或输入追踪",
+                    "am broadcast --user 0 -a com.jiusis.mistep.DEBUG -p com.android.systemui --es diagnosticRequest "
+                            + java.util.UUID.randomUUID().toString().replace("-","")
+                            + " --ez diagnosticStart false --es diagnosticBootId \"$(cat /proc/sys/kernel/random/boot_id)\"",7));
+        }
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(45);
         for (RuntimeDiagnosticSources.Source source : RuntimeDiagnosticSources.ALL) {
             if (!allowed || System.nanoTime() >= deadline) {
@@ -104,24 +103,7 @@ final class RuntimeDiagnosticCollector {
                 parts.set(i, RuntimeDiagnosticBundle.confirmTrace(part, request, process));
         }
         parts.add(RuntimeDiagnosticBundle.analyze(parts));
-        return new RuntimeDiagnosticBundle(now, parts, attachments).withDescription(description);
-    }
-    static RuntimeDiagnosticBundle.Part startRecording() {
-        return command("03-recording-request.txt", "主动请求6秒数值追踪；记录boot/PID/墙钟/elapsed以核对ARM身份", """
-                [ "$(id -u)" = 0 ] || exit 1
-                dumpsys window policy | grep -q 'inputRestricted=false' || exit 2
-                date -u '+request UTC %Y-%m-%dT%H:%M:%SZ'
-                date '+requestEpoch=%s'
-                printf 'requestBootId='; cat /proc/sys/kernel/random/boot_id
-                printf 'requestElapsedSeconds='; cut -d ' ' -f 1 /proc/uptime
-                printf 'requestServerPID='; pidof system_server
-                printf 'requestSystemUiPID='; pidof com.android.systemui
-                am broadcast -a com.jiusis.mistep.DEBUG --ez traceInput true -p com.android.systemui
-                """, 25);
-    }
-    static RuntimeDiagnosticBundle.Part stopRecording() {
-        return command("03-recording-stop.txt", "显式结束短时追踪",
-                "am broadcast -a com.jiusis.mistep.DEBUG --ez stopInputTrace true -p com.android.systemui", 7);
+        return new RuntimeDiagnosticBundle(now, parts).withDescription(description);
     }
     private static String header(Context context) {
         String version;

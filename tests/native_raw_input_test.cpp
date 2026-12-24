@@ -1,9 +1,12 @@
+#include "../module/src/main/cpp/raw_dispatch_api33.h"
 #include "../module/src/main/cpp/raw_dispatch_policy.h"
 
 #include <cstdio>
 #include <cstdlib>
-#include <dlfcn.h>
 #include <initializer_list>
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#endif
 
 namespace {
 int checks;
@@ -42,25 +45,168 @@ int original(void* dispatcher, void* connection, void* entry) {
 }
 
 void run(const mistep::Zoom& zoom, uint8_t* entry, bool remap,
-        const mistep::TopInput& top = {}, bool profile = false) {
+        const mistep::TopInput& top = {}, bool profile = true,
+        mistep::EventLayout layout = mistep::kApi35Layout) {
     uint8_t before[160];
     std::memcpy(before, entry, sizeof(before));
     expected_local = mistep::read<mistep::Transform>(entry, 0x1c);
     expected_raw = mistep::read<mistep::Transform>(entry, 0x44);
-    bool upper = profile && top.uid >= 10000 && mistep::read<int32_t>(entry,0x84)==top.uid
+    layout.has_target_uid = layout.has_target_uid && profile;
+    bool upper = layout.has_target_uid && top.uid >= 10000 && mistep::read<int32_t>(entry,0x84)==top.uid
             && mistep::uniform_basis(expected_local,1/top.scale);
     const mistep::Zoom selected = upper ? mistep::Zoom{top.scale,top.offset_y,top.offset_x} : zoom;
     if (remap) check(mistep::corrected_raw(selected, expected_local, expected_raw, expected_raw),
             "expected inverse available");
     const int before_calls = original_calls;
     bool observed = !remap;
+    bool observed_top = true;
     const int result = mistep::publish(original, reinterpret_cast<void*>(0x1234),
-            reinterpret_cast<void*>(0x5678), entry, zoom, &observed, top, profile);
+            reinterpret_cast<void*>(0x5678), entry, zoom, layout, &observed, top, &observed_top);
     check(observed == remap, "remap decision matches actual geometry");
+    check(observed_top == (upper && remap), "TOP reported only for eligible layout and geometry");
     check(result == publish_result, "original return value preserved");
     check(original_calls == before_calls + 1, "original called exactly once");
     check(std::memcmp(before, entry, sizeof(before)) == 0,
             "entire entry restored after success or retry");
+}
+
+void test_api33_profiles() {
+    const auto& xaga = mistep::kApi33CtorProfiles[0];
+    const auto& thyme = mistep::kApi33CtorProfiles[1];
+    check(mistep::api33_ctor_profile(33, xaga.dispatcher_id) == &xaga
+            && mistep::api33_ctor_profile(33, thyme.dispatcher_id) == &thyme,
+            "only the inspected SDK 33 dispatchers opt in");
+    for (int sdk : {32, 34, 35, 36, 37}) {
+        check(mistep::api33_ctor_profile(sdk, xaga.dispatcher_id) == nullptr,
+                "A13 constructor path excluded on other SDKs");
+    }
+    mistep::elf::BuildId unknown{};
+    check(mistep::api33_ctor_profile(33, unknown) == nullptr, "unknown dispatcher stays untouched");
+    check(xaga.matches(xaga.vendor_id, 0xb0010, xaga.prologue)
+            && thyme.matches(thyme.vendor_id, 0xacd98, thyme.prologue),
+            "known matching vendor, symbol and prologue accepted");
+    check(!xaga.matches(thyme.vendor_id, 0xb0010, xaga.prologue)
+            && !thyme.matches(unknown, 0xacd98, thyme.prologue)
+            && !xaga.matches(xaga.vendor_id, 0xb00c0, xaga.prologue)
+            && !thyme.matches(thyme.vendor_id, 0xacd98, xaga.prologue),
+            "unknown or mismatched vendor, alternate constructor and prologue rejected");
+    check(!mistep::kApi33CtorLayout.has_target_uid, "A13 has no TOP UID match");
+
+    uint8_t elf_bytes[192]{};
+    const auto read_fixture = [](void* context, uintptr_t at, void* out, size_t size) {
+        const auto& bytes = *static_cast<decltype(elf_bytes)*>(context);
+        if (at > sizeof(bytes) || size > sizeof(bytes) - at) return false;
+        std::memcpy(out, bytes + at, size);
+        return true;
+    };
+    const mistep::elf::Reader reader{read_fixture, &elf_bytes};
+    mistep::elf::Header header{};
+    std::memcpy(header.ident, "\x7f" "ELF", 4);
+    header.ident[4] = mistep::elf::kClass64;
+    header.ident[5] = mistep::elf::kDataLsb;
+    header.type = mistep::elf::kTypeDyn;
+    header.machine = mistep::elf::kMachineAarch64;
+    header.phoff = sizeof(header);
+    header.phentsize = sizeof(mistep::elf::Segment);
+    header.phnum = 1;
+    write(elf_bytes, 0, header);
+    mistep::elf::Segment segment{};
+    segment.type = mistep::elf::kSegmentNote;
+    segment.offset = 120;
+    segment.filesz = 56;
+    segment.align = 4;
+    write(elf_bytes, sizeof(header), segment);
+    const uint32_t sdk_note[] = {8, 4, 1};
+    write(elf_bytes, segment.offset, sdk_note);
+    const uint32_t build_note[] = {4, 16, 3};
+    write(elf_bytes, segment.offset + 24, build_note);
+    std::memcpy(elf_bytes + segment.offset + 36, "GNU", 4);
+    write(elf_bytes, segment.offset + 40, xaga.vendor_id);
+    mistep::elf::BuildId id{};
+    check(mistep::elf::file_build_id(reader, id)
+            && std::memcmp(id, xaga.vendor_id, sizeof(id)) == 0, "GNU note follows vendor SDK note");
+    segment.filesz--;
+    write(elf_bytes, sizeof(header), segment);
+    check(!mistep::elf::file_build_id(reader, id), "truncated GNU build ID rejected");
+    segment.filesz++;
+    write(elf_bytes, sizeof(header), segment);
+    header.machine = 62;
+    write(elf_bytes, 0, header);
+    check(!mistep::elf::file_build_id(reader, id), "non-arm64 vendor rejected");
+}
+
+void test_api33_ctor() {
+    alignas(8) uint8_t event[160]{};
+    alignas(8) uint8_t entry[160]{};
+    const mistep::Zoom zoom{.75f, 540, 210};
+    const auto raw = identity();
+    auto local = raw;
+    local.m[0] = local.m[4] = 1 / zoom.scale;
+    local.m[6] = -392;
+    local.m[7] = -1337;
+    write(entry, 0x1c, local);
+    write(entry, 0x44, raw);
+    write<float>(entry, 0x6c, 1);
+    write<int32_t>(entry, 0x84, 10321); // 模拟填入与 UID 相等的动作码。
+    write<const void*>(entry, 0x8, event);
+    write<int32_t>(event, 0xc, 3);
+    write<uint32_t>(event, 0x30, 0x1002);
+    write<int32_t>(event, 0x34, 0);
+    write<uint32_t>(event, 0x38, 0x101);
+    write<int32_t>(event, 0x3c, 1);
+    uint8_t expected[sizeof(entry)]{};
+    uint8_t before_event[sizeof(event)]{};
+    std::memcpy(expected, entry, sizeof(entry));
+    std::memcpy(before_event, event, sizeof(event));
+
+    check(mistep::prepare_api33_raw(entry, zoom), "eligible queue item corrected during creation");
+    const auto prepared = mistep::read<mistep::Transform>(entry, 0x44);
+    check(mistep::close(prepared.m[0] * (400 * zoom.scale + zoom.offset_x)
+            + prepared.m[6], 400), "prepared raw X preserves main-region absolute coordinate");
+    check(mistep::close(prepared.m[4] * (600 * zoom.scale + zoom.offset_y)
+            + prepared.m[7], 600), "prepared raw Y preserves main-region absolute coordinate");
+    write(expected, 0x44, prepared);
+    check(std::memcmp(expected, entry, sizeof(entry)) == 0
+            && std::memcmp(before_event, event, sizeof(event)) == 0,
+            "only raw matrix changed; action, local transform and event intact");
+
+    // 模拟发送堵塞后再尝试，队列持有构造时的一份矩阵。
+    for (int result : {-11, -11, 0}) {
+        const auto signed_matrix = mistep::read<mistep::Transform>(entry, 0x44);
+        const auto published_matrix = mistep::read<mistep::Transform>(entry, 0x44);
+        check(std::memcmp(&signed_matrix, &published_matrix, sizeof(prepared)) == 0
+                && std::memcmp(&published_matrix, &prepared, sizeof(prepared)) == 0,
+                "sign and publish read the same matrix on every attempt");
+        if (result == -11) {
+            check(!mistep::prepare_api33_raw(entry, zoom)
+                    && std::memcmp(expected, entry, sizeof(entry)) == 0,
+                    "already corrected entry is unchanged if replayed");
+        }
+    }
+
+    const auto no_rewrite = [&]() {
+        uint8_t snapshot[sizeof(entry)]{};
+        std::memcpy(snapshot, entry, sizeof(entry));
+        check(!mistep::prepare_api33_raw(entry, zoom)
+                && std::memcmp(snapshot, entry, sizeof(entry)) == 0,
+                "ineligible entry remains byte-identical");
+    };
+    write(entry, 0x44, raw);
+    write<uint8_t>(entry, 0x8c, 1); no_rewrite();
+    write<uint8_t>(entry, 0x8c, 0);
+    write<uint32_t>(entry, 0x18, 8); no_rewrite();
+    write<uint32_t>(entry, 0x18, 0);
+    write<float>(entry, 0x6c, .8f); no_rewrite();
+    write<float>(entry, 0x6c, 1);
+    write<int32_t>(event, 0xc, 2); no_rewrite();
+    write<int32_t>(event, 0xc, 3);
+    write<uint32_t>(event, 0x30, 0x101); no_rewrite();
+    write<uint32_t>(event, 0x30, 0x1002);
+    write<int32_t>(event, 0x34, 1); no_rewrite();
+    write<int32_t>(event, 0x34, 0);
+    write<const void*>(entry, 0x8, nullptr); no_rewrite();
+    write<const void*>(entry, 0x8, event);
+    write(entry, 0x1c, raw); no_rewrite();
 }
 }  // namespace
 
@@ -201,6 +347,35 @@ int main() {
     check(std::fabs(upper_raw.m[0]*2333+upper_raw.m[6]-42/right.scale)<.001f,"right raw X subtracts physical origin");
     check(std::fabs(upper_raw.m[4]*550+upper_raw.m[7]-42/right.scale)<.001f,"right raw Y subtracts physical origin");
     write(entry,0x1c,local);run(zoom,entry,true,right,true); // Same UID main keeps its distinct native matrix.
+
+    check(mistep::event_layout(33) == nullptr && mistep::event_layout(34) == &mistep::kApi34Layout
+            && mistep::event_layout(35) == &mistep::kApi35Layout
+            && mistep::event_layout(37) == &mistep::kApi35Layout, "SDK selects the verified layout");
+    // OS1 的动作码可能恰好等于测试 UID。即使缩放匹配也只能使用主区的坐标。
+    const auto& api34 = *mistep::event_layout(34);
+    const mistep::TopInput same_scale{10321, zoom.scale, 427, 803};
+    write<uint32_t>(event, 0x30, 0x1002);
+    write<int32_t>(event, 0x34, 0);
+    write<uint32_t>(event, 0x38, 0x101);
+    write<int32_t>(event, 0x3c, 1);
+    write<int32_t>(entry, 0x84, same_scale.uid);
+    for (int result : {0, -11, -32}) {
+        publish_result = result;
+        run(zoom, entry, true, same_scale, true, api34);
+    }
+    write(entry, 0x1c, upper);
+    run(zoom, entry, false, top, true, api34);
+    write(entry, 0x1c, local);
+    write<int32_t>(event, 0x34, 1);
+    run(zoom, entry, false, same_scale, true, api34);
+    write<int32_t>(event, 0x34, 0);
+    write<uint32_t>(event, 0x30, 0x101);
+    run(zoom, entry, false, same_scale, true, api34);
+
+    test_api33_profiles();
+    test_api33_ctor();
+
+#if defined(__ANDROID__)
     void* libui = dlopen("/system/lib64/libui.so", RTLD_NOW);
     check(libui != nullptr, "real target libui opened in isolated process");
     using Set = void (*)(void*, float, float, float, float);
@@ -216,6 +391,7 @@ int main() {
             && native_matrix.type == 0x80000000u, "40-byte column-major layout matches real libui");
     check(sx(&native_matrix) == 2 && sy(&native_matrix) == 5, "real libui reads expected basis");
     dlclose(libui);
+#endif
     std::printf("NativeRawInput: %d checks passed; isolated process, no system hook installed\n", checks);
     return 0;
 }

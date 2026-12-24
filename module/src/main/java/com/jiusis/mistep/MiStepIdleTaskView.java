@@ -24,9 +24,31 @@ final class MiStepIdleTaskView {
             }
             // Validate all entries before changing any; preserve the original global organizer.
             for (int id : retired) XposedHelpers.callMethod(listeners, "remove", id);
-            boolean notFound = XposedHelpers.getBooleanField(controller, "mTaskNotFound");
-            XposedHelpers.callMethod(controller, "resetTaskInfo");
+            boolean notFound = false;
+            try { notFound = XposedHelpers.getBooleanField(controller, "mTaskNotFound"); }
+            catch (Throwable ignored) { }
+            if (ShellCompat.hasMethod(controller.getClass(), "resetTaskInfo", 0))
+                XposedHelpers.callMethod(controller, "resetTaskInfo");
+            else {
+                clearField(controller, "mTaskInfo");
+                clearField(controller, "mTaskToken");
+                clearField(controller, "mTaskLeash");
+            }
             log.accept("reset idle TaskView notFound=" + notFound + " retired=" + retired);
+        }
+    }
+
+    private static void clearField(Object receiver, String name) {
+        for (Class<?> type = receiver.getClass(); type != null; type = type.getSuperclass()) {
+            try {
+                java.lang.reflect.Field field = type.getDeclaredField(name);
+                field.setAccessible(true);
+                field.set(receiver, null);
+                return;
+            } catch (NoSuchFieldException ignored) {
+            } catch (Throwable ignored) {
+                return;
+            }
         }
     }
 }

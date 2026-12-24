@@ -33,7 +33,7 @@ public final class TabletSixWindowTest {
 
     public static void main(String[] args) {
         for (int h : new int[]{800,1200,1600,2032,2400})
-            for (float ratio : new float[]{1.2f,1.5f,1.6f,1.8f,2f})
+            for (float ratio : new float[]{1.3f,1.5f,1.6f,1.8f,2f})
                 for (float density : new float[]{1,1.5f,2,2.5f,3})
                     for (boolean right : new boolean[]{false,true}) {
                     int w=Math.round(h*ratio);

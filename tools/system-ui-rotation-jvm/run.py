@@ -52,30 +52,30 @@ public class SystemUiRotationRegression {
  public static void main(String[]args){
   Display d=new Display();Node main=new Node(d,new Node(d,null));main.mFixedRotationTransformState=new State();
   MiStepSystemUiRotation owner=new MiStepSystemUiRotation();Window status=window(d,2012,"keyboard.vendor","InputMethodDialog");
-  owner.update(status,d,main,s->{});check(status.mToken.applies==1,"main system bar did not receive rotated configuration");
+  owner.update(status,d,main,false,s->{});check(status.mToken.applies==1,"main system bar did not receive rotated configuration");
   check(status.mToken.mFixedRotationTransformState!=main.mFixedRotationTransformState,"system bar shares app finish lifecycle");
   check(status.mToken.leashes==0,"legacy native token rotation received a second translation leash");
   Window shellBar=window(d,2012,"keyboard.vendor","InputMethodDialog");shellBar.mToken.mTransitionController.shell=true;
-  owner.update(shellBar,d,main,s->{});check(shellBar.mToken.leashes==1,"Shell rotation did not acquire its native position leash");
-  owner.update(status,d,main,s->{});check(status.mToken.applies==1,"same native state unnecessarily restarted");
+  owner.update(shellBar,d,main,false,s->{});check(shellBar.mToken.leashes==1,"Shell rotation did not acquire its native position leash");
+  owner.update(status,d,main,false,s->{});check(status.mToken.applies==1,"same native state unnecessarily restarted");
   Window ime=window(d,2011,"keyboard.vendor","InputMethod");d.target=new Window(main,1,"main","main");
-  owner.update(ime,d,main,s->{});check(ime.mToken.applies==1,"real IME direction was not configured");
+  owner.update(ime,d,main,false,s->{});check(ime.mToken.applies==1,"real IME direction was not configured");
   Window imeChild=window(d,1000,"keyboard.vendor","PopupWindow");
   imeChild.mIsImWindow=true;imeChild.mParentWindow=ime;imeChild.mToken=new Node(d,new Node(d,null));
-  owner.update(imeChild,d,main,s->{});check(imeChild.mToken.applies==1,"visible IME child panel did not receive rotation");
-  d.target.task.mode=5;owner.update(ime,d,main,s->{});check(ime.mToken.finishes==1,"native floating keyboard retained main rotation");
-  d.target.task.mode=1;owner.update(ime,d,main,s->{});check(ime.mToken.applies==2,"return to main failed to reconfigure IME");
-  Window other=window(d,2000,"foreign","StatusBar");owner.update(other,d,main,s->{});check(other.mToken.applies==0,"foreign overlay was changed");
-  Window foreignDisplay=window(new Display(),2011,"keyboard.vendor","InputMethod");owner.update(foreignDisplay,d,main,s->{});check(foreignDisplay.mToken.applies==0,"foreign display was changed");
+  owner.update(imeChild,d,main,false,s->{});check(imeChild.mToken.applies==1,"visible IME child panel did not receive rotation");
+  d.target.task.mode=5;owner.update(ime,d,main,false,s->{});check(ime.mToken.finishes==1,"native floating keyboard retained main rotation");
+  d.target.task.mode=1;owner.update(ime,d,main,false,s->{});check(ime.mToken.applies==2,"return to main failed to reconfigure IME");
+  Window other=window(d,2000,"foreign","StatusBar");owner.update(other,d,main,false,s->{});check(other.mToken.applies==0,"foreign overlay was changed");
+  Window foreignDisplay=window(new Display(),2011,"keyboard.vendor","InputMethod");owner.update(foreignDisplay,d,main,false,s->{});check(foreignDisplay.mToken.applies==0,"foreign display was changed");
   Window nativeRotated=window(d,2011,"keyboard.vendor","InputMethod");nativeRotated.mToken.mFixedRotationTransformState=new State();
-  owner.update(nativeRotated,d,main,s->{});check(nativeRotated.mToken.applies==0,"native rotation owner was replaced");
-  Object original=status.mToken.mFixedRotationTransformState;main.mFixedRotationTransformState=new State();owner.update(status,d,main,s->{});
+  owner.update(nativeRotated,d,main,false,s->{});check(nativeRotated.mToken.applies==0,"native rotation owner was replaced");
+  Object original=status.mToken.mFixedRotationTransformState;main.mFixedRotationTransformState=new State();owner.update(status,d,main,false,s->{});
   check(status.mToken.applies==2&&status.mToken.finishes==1,"main token handoff left old system rotation");check(main.finishes==0,"system UI cleanup finished the app");
   status.mToken.mFixedRotationTransformState=new State();owner.clear(s->{});check(status.mToken.finishes==1,"exit finished a replacement native state");
   check(ime.mToken.finishes==2,"exit did not release owned keyboard rotation");
-  Window side=window(d,2011,"keyboard.vendor","InputMethod");main.multi=true;owner.update(side,d,main,s->{});check(side.mToken.applies==0,"side app supplied system orientation");main.multi=false;
-  main.home=true;owner.update(side,d,main,s->{});check(side.mToken.applies==0,"Home inherited previous app orientation");main.home=false;
-  Window removed=window(d,2011,"keyboard.vendor","InputMethod");removed.mToken.parent=null;owner.update(removed,d,main,s->{});check(removed.mToken.applies==0,"detached token acquired a transform");
+  Window side=window(d,2011,"keyboard.vendor","InputMethod");main.multi=true;owner.update(side,d,main,false,s->{});check(side.mToken.applies==0,"side app supplied system orientation");main.multi=false;
+  main.home=true;owner.update(side,d,main,false,s->{});check(side.mToken.applies==0,"Home inherited previous app orientation");main.home=false;
+  Window removed=window(d,2011,"keyboard.vendor","InputMethod");removed.mToken.parent=null;owner.update(removed,d,main,false,s->{});check(removed.mToken.applies==0,"detached token acquired a transform");
   Window[] nativePanels={window(d,2000,"com.android.systemui","StatusBar"),
     window(d,2019,"com.android.systemui","NavigationBar0"),
     window(d,2040,"com.android.systemui","NotificationShade"),
@@ -87,10 +87,29 @@ public class SystemUiRotationRegression {
     window(d,2040,"foreign","NotificationShade"),
     window(d,2038,"com.android.systemui","MiStepHost"),
     window(d,2036,"com.android.systemui","Screenshot"),
-    window(d,2017,"com.android.systemui","MiStepQuickAppPicker")};
-  for(int j=0;j<nativePanels.length;j++){Window panel=nativePanels[j];owner.update(panel,d,main,s->{});
+    window(d,2017,"com.android.systemui","MiStepQuickAppPicker"),
+    window(d,2017,"com.android.systemui","MiStepTilePicker"),
+    window(d,2017,"com.android.systemui","MiStepCodePicker"),
+    window(d,2017,"com.android.systemui","MiStepClipboard")};
+  for(int j=0;j<nativePanels.length;j++){Window panel=nativePanels[j];owner.update(panel,d,main,false,s->{});
     check(panel.mToken.applies==(j<8?1:0),"main native panel whitelist: "+panel.mAttrs.title);}
-  main.home=true;owner.update(ime,d,main,s->{});main.home=false;owner.clear(s->{});
+  Window os1Nav=window(d,2019,"com.android.systemui","NavigationBar0");
+  owner.update(os1Nav,d,main,true,s->{});
+  check(os1Nav.mToken.applies==0,"A14 phone navigation must stay in physical orientation");
+  owner.update(os1Nav,d,main,false,s->{});
+  check(os1Nav.mToken.applies==1,"other displays and versions still use the native rotation");
+  owner.update(os1Nav,d,main,true,s->{});
+  check(os1Nav.mToken.finishes==1&&os1Nav.mToken.mFixedRotationTransformState==null,
+      "changed navigation policy did not release the previously owned rotation");
+  Object nativeNavState=new State();os1Nav.mToken.mFixedRotationTransformState=nativeNavState;
+  owner.update(os1Nav,d,main,true,s->{});
+  check(os1Nav.mToken.mFixedRotationTransformState==nativeNavState&&os1Nav.mToken.finishes==1,
+      "A14 phone policy must preserve rotation installed by the system");
+  int panelApplies=nativePanels[0].mToken.applies;
+  owner.update(nativePanels[0],d,main,true,s->{});
+  check(nativePanels[0].mToken.applies==panelApplies&&nativePanels[0].mToken.finishes==0,
+      "A14 phone navigation exception must not deconfigure the genuine status bar");
+  main.home=true;owner.update(ime,d,main,false,s->{});main.home=false;owner.clear(s->{});
   for(int j=0;j<nativePanels.length;j++)check(nativePanels[j].mToken.finishes==(j<8?1:0),"native panel owned cleanup: "+nativePanels[j].mAttrs.title);
   Window privacy=window(d,2017,"com.android.systemui","FlaresView");Object spec=new Object(),tx=new Object();
   check(MiStepSystemUiRotation.magnifyPrivacy(privacy,d,spec,tx),"late permission window did not acquire native magnification");

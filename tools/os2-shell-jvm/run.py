@@ -1,4 +1,4 @@
-"""Exercise the actual OS2 TaskView/controller compatibility branches."""
+"""Replay production TaskView binding and callbacks across the inspected Shell generations."""
 from pathlib import Path
 import os
 import subprocess
@@ -7,11 +7,15 @@ import sys
 root = Path(__file__).resolve().parents[2]
 out = Path(sys.argv[1])
 out.mkdir(parents=True, exist_ok=True)
+host = (root / 'module/src/main/java/com/jiusis/mistep/MiStepHost.java').read_text(encoding='utf-8-sig')
+listener = host[host.index('    private Object makeListener('):host.index('    private void onTaskIdKnown(')]
 files = {
-    'android/content/Context.java': 'package android.content;public class Context {}',
+    'android/content/Context.java': 'package android.content;public class Context {public ClassLoader getClassLoader(){return getClass().getClassLoader();}}',
+    'android/content/ComponentName.java': 'package android.content;public class ComponentName {}',
     'android/graphics/Rect.java': 'package android.graphics;public class Rect {public int left,top,right,bottom;public Rect(){}public Rect(int a,int b,int c,int d){left=a;top=b;right=c;bottom=d;}public void set(Rect r){left=r.left;top=r.top;right=r.right;bottom=r.bottom;}public int width(){return right-left;}public int height(){return bottom-top;}public boolean equals(Object o){if(!(o instanceof Rect))return false;Rect r=(Rect)o;return left==r.left&&top==r.top&&right==r.right&&bottom==r.bottom;}}',
     'de/robv/android/xposed/XposedHelpers.java': '''package de.robv.android.xposed;
 public class XposedHelpers {
+ public static Class<?> findClass(String n,ClassLoader loader){try{return Class.forName(n,false,loader);}catch(ClassNotFoundException e){throw new IllegalArgumentException(n,e);}}
  public static Object getObjectField(Object o,String n){try{return o.getClass().getField(n).get(o);}catch(NoSuchFieldException e){throw new NoSuchFieldError(n);}catch(Exception e){throw new RuntimeException(e);}}
  public static Object callMethod(Object o,String n,Object...a){try{for(var m:o.getClass().getMethods())if(m.getName().equals(n)&&m.getParameterCount()==a.length)return m.invoke(o,a);throw new NoSuchMethodException(n);}catch(Exception e){throw new RuntimeException(e);}}
  public static Object newInstance(Class<?> c,Object...a){try{for(var x:c.getDeclaredConstructors())if(x.getParameterCount()==a.length){x.setAccessible(true);return x.newInstance(a);}throw new NoSuchMethodException(c.getName());}catch(Exception e){throw new RuntimeException(e);}}
@@ -21,9 +25,39 @@ public class XposedHelpers {
     'android/view/SurfaceControl.java': 'package android.view;public class SurfaceControl {public static class Transaction extends com.jiusis.mistep.Os2ShellRegression.Tx {public void apply(){}public void close(){}}}',
     'com/android/wm/shell/common/SyncTransactionQueue.java': 'package com.android.wm.shell.common;public class SyncTransactionQueue {}',
     'com/android/wm/shell/ShellTaskOrganizer.java': 'package com.android.wm.shell;public class ShellTaskOrganizer {}',
+    'com/android/wm/shell/RootTaskDisplayAreaOrganizer.java': 'package com.android.wm.shell;public class RootTaskDisplayAreaOrganizer {}',
+    'com/android/wm/shell/transition/Transitions.java': '''
+package com.android.wm.shell.transition;
+public class Transitions {
+    public static boolean ENABLE_SHELL_TRANSITIONS;
+}''',
+    'com/android/wm/shell/TaskView.java': '''
+package com.android.wm.shell;
+import android.content.ComponentName;
+public class TaskView {
+    public interface Listener {
+        void onTaskCreated(int id, ComponentName activity);
+        void onTaskVisibilityChanged(int id, boolean visible);
+        void onTaskRemovalStarted(int id);
+    }
+    public Object mTaskToken, mTaskLeash;
+    public int taskId, prepares;
+    public Listener listener;
+    public void onTaskVanished(Object task) {
+        throw new AssertionError("Legacy TaskView vanish detaches the live leash");
+    }
+    private void prepareCloseAnimation() {
+        listener.onTaskRemovalStarted(taskId);
+        mTaskToken = mTaskLeash = null;
+        prepares++;
+    }
+}''',
     'com/android/wm/shell/common/ShellExecutor.java': 'package com.android.wm.shell.common;public interface ShellExecutor extends java.util.concurrent.Executor {}',
     'com/jiusis/mistep/Os2ShellRegression.java': r'''package com.jiusis.mistep;
-import java.util.*;import java.util.concurrent.Executor;import android.content.Context;import android.graphics.Rect;import android.window.WindowContainerTransaction;
+import java.util.*;import java.lang.reflect.InvocationHandler;import java.lang.reflect.Method;import java.lang.reflect.Proxy;
+import java.util.concurrent.Executor;import java.util.function.Consumer;import android.content.Context;import android.graphics.Rect;import android.window.WindowContainerTransaction;
+import com.android.wm.shell.taskview.TaskView;
+import de.robv.android.xposed.XposedHelpers;
 public class Os2ShellRegression {
  static int checks;static void check(boolean b,String m){checks++;if(!b)throw new AssertionError(m);}
  public static class Controller {public String task;public Controller(String t){task=t;}}
@@ -40,8 +74,50 @@ public class Os2ShellRegression {
  public static class Track {public Object mActiveTransition;public List<Object>mReadyTransitions=new ArrayList<>();}
  public static class LegacyShell {public List<Object>mPendingTransitions=new ArrayList<>(),mReadyDuringSync=new ArrayList<>();public List<Track>mTracks=new ArrayList<>();public List<Runnable>mRunWhenIdleQueue=new ArrayList<>();}
  public static class ModernShell {int calls;public boolean isIdle(){calls++;return false;}public void runOnIdle(Runnable r){calls+=10;}}
+ public interface TransitionObserver { void ready(); }
+ public static class ObserverListShell {
+  public final ArrayList<Object> mObservers = new ArrayList<>();
+ }
+ public static class NativeObserverShell extends ObserverListShell {
+  int calls;
+  public void registerObserver(TransitionObserver observer) {
+   calls++;
+   mObservers.add(observer);
+  }
+ }
  public static class LegacyArea {public Map<Integer,Object>mDisplayAreasInfo=new HashMap<>();}
  public static class ModernArea extends LegacyArea {public Object own=new Object();public Object getDisplayAreaInfo(int display){return own;}}
+ public static final class OlderTransitionFinish {
+  int calls;
+  WindowContainerTransaction wct;
+  Runnable transactionCallback;
+  public void onTransitionFinished(WindowContainerTransaction value,Runnable callback) {
+   calls++;
+   wct=value;
+   transactionCallback=callback;
+  }
+ }
+ public static final class ModernTransitionFinish {
+  int calls;
+  WindowContainerTransaction wct;
+  public void onTransitionFinished(WindowContainerTransaction value) {
+   calls++;
+   wct=value;
+  }
+ }
+ public static class CaptionOwner {
+  public Object mCaptionInsetsOwner=new Object();
+ }
+ public static class CaptionWct {
+  int calls;
+  Object token, owner;
+  public void removeInsetsSource(Object task,Object value,int index,int type) {
+   check(index==0&&type==32,"caption source index/type changed");
+   token=task;
+   owner=value;
+   calls++;
+  }
+ }
  public static class BindingViews {public Map<Object,Object>mTaskViews=new HashMap<>();}
  public static class RequestedState {public Rect mBounds=new Rect();public boolean mVisible;}
  public static class Surface {int id;boolean valid=true;public Surface(int i){id=i;}public Surface(Surface s,String label){id=s.id;}public int getLayerId(){return id;}public boolean isValid(){return valid;}}
@@ -52,6 +128,157 @@ public class Os2ShellRegression {
  public static class BindingController {public Object mTaskToken,mTaskInfo,mPendingInfo,mTaskLeash,mSurfaceControl=new Object();public boolean mSurfaceCreated=true;public BindingBase mTaskViewBase=new BindingBase();public BindingOrganizer mTaskOrganizer=new BindingOrganizer();public BindingListener mListener=new BindingListener();public Executor mListenerExecutor;int captions;public void applyCaptionInsetsIfNeeded(){captions++;}}
  public static class Tx {int parents,shows,crops;Object parent;public void reparent(Object s,Object p){parents++;parent=p;}public void show(Object s){shows++;}public void setPosition(Object s,float x,float y){}public void setWindowCrop(Object s,int w,int h){crops++;check(w==1080&&h==2460,"native crop dimensions lost");}}
  public static class BindingWct {Object token;Rect bounds;boolean hidden;public void setBounds(Object t,Rect b){token=t;bounds=b;}public void setHidden(Object t,boolean h){token=t;hidden=h;}}
+ public static class CompactController {
+  public Object mTaskToken,mTaskInfo,mPendingInfo,mTaskLeash,mSurfaceControl=new Object();
+  public boolean mSurfaceCreated=true;
+  public BindingBase mTaskViewBase=new BindingBase();
+  public BindingOrganizer mTaskOrganizer=new BindingOrganizer();
+  public TaskView.Listener mListener;
+  public Executor mListenerExecutor;
+  int resets;
+  public void resetTaskInfo(){mTaskToken=mTaskInfo=mPendingInfo=mTaskLeash=null;resets++;}
+  public void onTaskVanished(BindingInfo info){throw new AssertionError("OS1 vanilla vanish would detach the leash");}
+ }
+ static final class HostCallbacks {
+  final Context ctx;
+  HostCallbacks(){this(new Context());}
+  HostCallbacks(Context ctx){this.ctx=ctx;}
+  final Slot[] slots={new Slot()};
+  final List<Runnable> main=new ArrayList<>();
+  final List<String> events=new ArrayList<>();
+  static class Slot {int index,taskId=-1;}
+  void postForSlot(Slot slot, Consumer<Slot> action){main.add(()->action.accept(slot));}
+  void drain(){while(!main.isEmpty())main.remove(0).run();}
+  void log(String s){if(s.contains("failed"))throw new AssertionError(s);}
+  void updateHint(Slot s){}
+  int workspaceAlpha;
+  void setWorkspaceAlpha(int alpha){}
+  void onTaskIdKnown(int slot,int taskId){slots[slot].taskId=taskId;events.add("created "+taskId);}
+  void onTaskInfo(int slot,Object info){}
+  void onTaskVisibility(int slot,int taskId,boolean visible){events.add("visible "+taskId+" "+visible);}
+  void onTaskRemovalStarted(int slot,int taskId){events.add("removed "+taskId);slots[slot].taskId=-1;}
+  __HOST_LISTENER__
+ }
+ static void os1() {
+  var host=new HostCallbacks();var views=new BindingViews();var controller=new CompactController();
+  controller.mListener=(TaskView.Listener)host.makeListener(0);
+  var callbacks=new ArrayList<Runnable>();controller.mListenerExecutor=callbacks::add;
+  controller.mListener.onTaskRemovalStarted();controller.mListener.onTaskVisibilityChanged(false);host.drain();
+  check(host.events.isEmpty(),"short callbacks before ownership must not target a slot");
+  views.mTaskViews.put(controller,new RequestedState());controller.mSurfaceCreated=false;
+  var info=new BindingInfo(new Object());var wct=new BindingWct();var canonical=new Surface(41);
+  check(Boolean.FALSE.equals(ShellCompat.call(views,"prepareOpenAnimation",controller,true,new Tx(),null,
+   info,canonical,wct))&&wct.hidden,"OS1 hidden prepare keeps the task hidden");
+  callbacks.remove(0).run();
+  check(host.events.isEmpty(),"Shell callback must enqueue to host main");
+  host.drain();
+  check(host.events.equals(List.of("created 46","visible 46 false")),"OS1 short created/visibility delivered in order");
+  controller.mSurfaceCreated=true;var tx=new Tx();
+  check(Boolean.TRUE.equals(ShellCompat.call(views,"prepareOpenAnimation",controller,false,tx,null,info,canonical,
+   new BindingWct()))&&tx.parent==controller.mSurfaceControl,"OS1 visible prepare without caption helper");
+  callbacks.remove(0).run();host.drain();
+  check(host.events.get(2).equals("visible 46 true"),"OS1 visibility uses bound task ID");
+  ShellCompat.retireTaskViewForHandoff(controller,new BindingInfo(new Object()));
+  check(controller.mTaskToken==info.token&&callbacks.isEmpty(),"foreign token must not retire OS1 binding");
+  ShellCompat.retireTaskViewForHandoff(controller,info);
+  check(controller.resets==1&&controller.mTaskToken==null&&controller.mTaskOrganizer.backs==2
+   &&callbacks.size()==1,"OS1 retirement resets ownership and intercept without detaching layer");
+  callbacks.remove(0).run();host.drain();
+  check(host.events.get(3).equals("removed 46")&&host.slots[0].taskId<0,"zero-argument removal clears bound ID");
+  ShellCompat.retireTaskViewForHandoff(controller,info);
+  check(callbacks.isEmpty()&&controller.resets==1,"OS1 retirement is idempotent");
+  OlderTransitionFinish olderFinish=new OlderTransitionFinish();
+  WindowContainerTransaction finishWct=new WindowContainerTransaction();
+  ShellCompat.finishTransition(olderFinish,finishWct);
+  check(olderFinish.calls==1&&olderFinish.wct==finishWct&&olderFinish.transactionCallback==null,
+   "OS1 transition must finish with its exact WCT and null optional callback");
+  ShellCompat.finishTransition(olderFinish,null);
+  check(olderFinish.calls==2&&olderFinish.wct==null,"OS1 abort must still finish the native transition");
+  ModernTransitionFinish modernFinish=new ModernTransitionFinish();
+  ShellCompat.finishTransition(modernFinish,finishWct);
+  check(modernFinish.calls==1&&modernFinish.wct==finishWct,"modern finish lost the original WCT");
+  CaptionWct captionWct=new CaptionWct();
+  ShellCompat.removeTaskViewCaptionInsets(captionWct,info.token,controller,32);
+  check(captionWct.calls==0,"OS1 must not invent a caption Insets owner");
+  CaptionOwner captionOwner=new CaptionOwner();
+  ShellCompat.removeTaskViewCaptionInsets(captionWct,info.token,captionOwner,32);
+  check(captionWct.calls==1&&captionWct.token==info.token&&captionWct.owner==captionOwner.mCaptionInsetsOwner,
+   "modern task must still remove exactly its own caption Insets");
+ }
+ static void android13() {
+  ClassLoader modern = Os2ShellRegression.class.getClassLoader();
+  ClassLoader legacy = new ClassLoader(modern) {
+   @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+    if (name.startsWith("com.android.wm.shell.taskview.")) throw new ClassNotFoundException(name);
+    return super.loadClass(name, resolve);
+   }
+  };
+  check(ShellCompat.taskViewClass(modern)==TaskView.class,"modern class should win when available");
+  check(ShellCompat.taskViewListenerClass(modern)==TaskView.Listener.class,"modern listener should win");
+  check(ShellCompat.taskViewClass(legacy)==com.android.wm.shell.TaskView.class,"A13 missed legacy TaskView");
+  check(ShellCompat.transitionWorkspaceBlocker(legacy) == null,
+          "legacy workspaces must enter the real-surface compatibility path");
+  com.android.wm.shell.transition.Transitions.ENABLE_SHELL_TRANSITIONS=true;
+  check(ShellCompat.transitionWorkspaceBlocker(legacy)!=null,"transitions flag alone cannot create a controller");
+  check("WCT cannot preserve both task roles".equals(ShellCompat.transitionWorkspaceBlocker(modern)),
+          "modern classes alone cannot make WCT preserve both task roles");
+  var view = new com.android.wm.shell.TaskView();
+  check(ShellCompat.taskViewController(view)==view,"the legacy TaskView is its own task listener");
+  var host = new HostCallbacks(new Context(){@Override public ClassLoader getClassLoader(){return legacy;}});
+  view.listener = (com.android.wm.shell.TaskView.Listener) host.makeListener(0);
+  Object token = new Object(), leash = new Object();
+  view.mTaskToken = token;
+  view.mTaskLeash = leash;
+  view.taskId = 46;
+  view.listener.onTaskCreated(46,new android.content.ComponentName());
+  view.listener.onTaskVisibilityChanged(46,true);
+  ShellCompat.retireTaskViewForHandoff(view,new BindingInfo(new Object()));
+  check(view.mTaskLeash==leash&&view.prepares==0,"foreign task cannot retire legacy TaskView");
+  ShellCompat.retireTaskViewForHandoff(view,new BindingInfo(token));
+  ShellCompat.retireTaskViewForHandoff(view,new BindingInfo(token));
+  check(view.mTaskToken==null&&view.prepares==1,"owner retirement runs native preparation once");
+  check(host.events.isEmpty(),"legacy callbacks stay on the host executor");
+  host.drain();
+  check(host.events.equals(List.of("created 46","visible 46 true","removed 46"))
+          &&host.slots[0].taskId<0,"A13 create, visibility and retirement callback order changed");
+ }
+ static void observerRegistration() {
+  List<String> delivery = new ArrayList<>();
+  TransitionObserver nativeObserver = () -> delivery.add("native");
+  TransitionObserver miStepObserver = () -> delivery.add("mistep");
+  ObserverListShell legacy = new ObserverListShell();
+  legacy.mObservers.add(nativeObserver);
+  check("mObservers".equals(ShellCompat.registerTransitionObserver(
+          legacy, TransitionObserver.class, miStepObserver, true)), "API 34 native list used");
+  ShellCompat.registerTransitionObserver(legacy, TransitionObserver.class, miStepObserver, true);
+  check(legacy.mObservers.equals(List.of(nativeObserver, miStepObserver)), "original order and identity preserved");
+  for (Object observer : legacy.mObservers) ((TransitionObserver) observer).ready();
+  check(delivery.equals(List.of("native", "mistep")), "both callbacks would receive dispatch");
+  for (boolean allowList : new boolean[]{false, true}) {
+   NativeObserverShell modern = new NativeObserverShell();
+   modern.mObservers.add(nativeObserver);
+   check("registerObserver".equals(ShellCompat.registerTransitionObserver(
+           modern, TransitionObserver.class, miStepObserver, allowList))
+           && modern.calls == 1
+           && modern.mObservers.equals(List.of(nativeObserver, miStepObserver)),
+           "native registration wins whenever the method is available");
+  }
+  ObserverListShell disabled = new ObserverListShell();
+  try {
+   ShellCompat.registerTransitionObserver(disabled, TransitionObserver.class, miStepObserver, false);
+   throw new AssertionError("observer list fallback used outside API 34");
+  } catch (RuntimeException expected) {
+   check(disabled.mObservers.isEmpty(), "disabled fallback leaves native list untouched");
+  }
+  Object foreign = new Object();
+  disabled.mObservers.add(foreign);
+  try {
+   ShellCompat.registerTransitionObserver(disabled, TransitionObserver.class, miStepObserver, true);
+   throw new AssertionError("unexpected native observer type accepted");
+  } catch (IllegalStateException expected) {
+   check(disabled.mObservers.equals(List.of(foreign)), "incompatible native list left untouched");
+  }
+ }
  public static void main(String[]args){
   Os2Transitions trans=new Os2Transitions();BindingController controller=new BindingController();controller.mListenerExecutor=Runnable::run;BindingWct wct=new BindingWct();Object rootToken=new Object();BindingInfo rootInfo=new BindingInfo(rootToken);trans.mTaskViews.put(controller,new RequestedState());
   Object result=ShellCompat.call(trans,"startRootTask",controller,rootInfo,new Surface(1),wct);
@@ -97,11 +324,17 @@ public class Os2ShellRegression {
   Object retained=binding.mTaskLeash;ShellCompat.call(views,"prepareOpenAnimation",binding,false,start,null,info,canonicalSurface,new BindingWct());check(binding.mTaskLeash==retained&&binding.mTaskOrganizer.backs==1,"repeat prepare leaked a native task handle");callbacks.remove(0).run();check(binding.mListener.created==1&&binding.mListener.visible==1,"non-fresh OS2 prepare repeated created callback");
   binding.mSurfaceCreated=false;BindingWct hiddenWct=new BindingWct();check(Boolean.FALSE.equals(ShellCompat.call(views,"prepareOpenAnimation",binding,true,start,null,info,canonicalSurface,hiddenWct))&&hiddenWct.hidden&&!state.mVisible,"OS2 hidden native view falsely accepted as ready");callbacks.remove(0).run();check(binding.mListener.visible==2,"OS2 hidden callback missing");
   try{ShellCompat.call(views,"prepareOpenAnimation",binding,true,start,finish,new BindingInfo(new Object()),canonicalSurface,new BindingWct());throw new AssertionError("occupied controller overwritten");}catch(IllegalStateException expected){checks++;}check(binding.mTaskToken==token,"foreign prepare mutated task identity");
-  System.out.println("OS2 Shell/TaskView compatibility checks="+checks+" passed");
+  int os2=checks;os1();
+  int os1=checks-os2;android13();
+  System.out.println("Shell/TaskView compatibility checks="+checks+" (API33="+(checks-os2-os1)
+          +", OS1-A14="+os1+", OS2="+os2+") passed");
+  int shellChecks=checks;
+  observerRegistration();
+  System.out.println("Transition observer registration checks="+(checks-shellChecks)+" passed");
  }
-}''',
+}'''.replace('__HOST_LISTENER__', listener),
     'com/android/wm/shell/taskview/TaskViewTaskController.java': 'package com.android.wm.shell.taskview;public class TaskViewTaskController {public TaskViewTaskController(android.content.Context c,com.android.wm.shell.ShellTaskOrganizer o,Object t,com.android.wm.shell.common.SyncTransactionQueue q){}}',
-    'com/android/wm/shell/taskview/TaskView.java': 'package com.android.wm.shell.taskview;public class TaskView {public TaskViewTaskController mTaskViewTaskController;public TaskView(android.content.Context c,TaskViewTaskController ctl){mTaskViewTaskController=ctl;}}',
+    'com/android/wm/shell/taskview/TaskView.java': 'package com.android.wm.shell.taskview;public class TaskView {public interface Listener {void onTaskCreated(int taskId);void onTaskVisibilityChanged(boolean visible);void onTaskRemovalStarted();}public TaskViewTaskController mTaskViewTaskController;public TaskView(android.content.Context c,TaskViewTaskController ctl){mTaskViewTaskController=ctl;}}',
 }
 paths = []
 for name, text in files.items():

@@ -56,7 +56,7 @@ static class HyperOsStyle {static int page(Object c){return 0;}}
 static class Slot {int index=1,sideRow=-1;boolean occupied,parked;Object controller=new Object(),cellBackground,cellBackgroundParent;int[]rect={0,0,267,609};int cellBackgroundWidth,cellBackgroundHeight;}
 static class Host {
  boolean sideScrolling;
- Bitmap wallpaperBackdrop;Object root=new Object(),ctx=new Object(),parent=new Object();static final int SLOT_MAIN=0;int removed;
+ Bitmap wallpaperBackdrop,clearWallpaperBackdrop;Object root=new Object(),ctx=new Object(),parent=new Object();static final int SLOT_MAIN=0;int removed;
  void applyWallpaperBackdrops(){}Object getSurfaceField(Object c,String f){return parent;}
  void removeCellBackground(Slot s){if(s.cellBackground!=null)removed++;s.cellBackground=null;s.cellBackgroundParent=null;}
  void destroyCellSurface(Object o){}void closeSurfaceObject(Object o,String n){if(o!=null)XposedHelpers.callMethod(o,n);}void log(String m){}
@@ -134,5 +134,6 @@ for name, text in files.items():
     paths.append(str(p))
 jdk = Path(os.environ["MISTEP_JAVA_BIN"])
 subprocess.run([str(jdk/'javac.exe'), '-encoding', 'UTF-8', '--release', '17', '-d', str(out),
-                str(src/'MiStepLiveBackdrop.java'), str(src/'MiStepLayout.java'), *paths], check=True)
+                str(src/'MiStepLiveBackdrop.java'), str(src/'MiStepLayout.java'),
+                str(src/'MiStepTransactionCommit.java'), *paths], check=True)
 subprocess.run([str(jdk/'java.exe'), '-cp', str(out), 'com.jiusis.mistep.BackdropRegression'], check=True)

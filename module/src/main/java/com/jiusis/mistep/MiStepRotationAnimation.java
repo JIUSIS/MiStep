@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Point;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.os.Build;
 import android.view.animation.AlphaAnimation;
 import android.view.animation.Animation;
 import android.view.animation.AnimationSet;
@@ -74,9 +75,23 @@ final class MiStepRotationAnimation {
     static boolean owns(Object activity) { return owned.containsKey(activity); }
 
     static boolean inTransition(Object activity) {
-        for (Object node = activity; node != null; node = XposedHelpers.callMethod(node, "getParent"))
+        for (Object node = activity; node != null; node = XposedHelpers.callMethod(node, "getParent")) {
+            // On API 33 the native method dereferences the controller even when absent.
+            if (Build.VERSION.SDK_INT == 33
+                    && XposedHelpers.getObjectField(node, "mTransitionController") == null) continue;
             if (Boolean.TRUE.equals(XposedHelpers.callMethod(node, "inTransition"))) return true;
+        }
         return false;
+    }
+
+    static Object fixedRotationLeash(Object token) {
+        try {
+            return XposedHelpers.callMethod(token, "getFixedRotationLeash");
+        } catch (NoSuchMethodError missingGetter) {
+            if (Build.VERSION.SDK_INT != 33) throw missingGetter;
+            // Read only the existing leash; the legacy creator requires Shell Transitions.
+            return XposedHelpers.getObjectField(token, "mFixedRotationTransformLeash");
+        }
     }
 
     /** Complete our fixed transform without WM creating a second snapshot rotation transition. */
@@ -102,7 +117,14 @@ final class MiStepRotationAnimation {
             // onCancelFixedRotationTransform starts screen freezing on OS2. Use the actual
             // configuration lifecycle without that display-level screenshot animation.
             Object record = XposedHelpers.callMethod(token, "asActivityRecord");
-            if (record != null) XposedHelpers.callMethod(record, "ensureActivityConfiguration");
+            if (record == null) continue;
+            try {
+                XposedHelpers.callMethod(record, "ensureActivityConfiguration");
+            } catch (NoSuchMethodError missingNoArg) {
+                if (Build.VERSION.SDK_INT >= 35) throw missingNoArg;
+                // 旧系统的配置刷新需要传入全局变化标记和保留窗口标记，沿用取消固定旋转的参数。
+                XposedHelpers.callMethod(record, "ensureActivityConfiguration", 0, false);
+            }
         }
     }
 
@@ -204,7 +226,7 @@ final class MiStepRotationAnimation {
         if (task == null) return false;
         Rect bounds = (Rect) XposedHelpers.callMethod(task, "getBounds");
         Object parent = XposedHelpers.callMethod(activity, "getParentSurfaceControl");
-        Object surface = XposedHelpers.callMethod(activity, "getFixedRotationLeash");
+        Object surface = fixedRotationLeash(activity);
         if (surface == null) surface = XposedHelpers.callMethod(activity, "getSurfaceControl");
         if (bounds == null || bounds.isEmpty() || parent == null || surface == null
                 || !Boolean.TRUE.equals(XposedHelpers.callMethod(surface, "isValid"))

@@ -9,12 +9,23 @@ import com.android.server.wm.WindowState;
 import java.util.ArrayList;
 import java.util.List;
 
-public class FakeRotationActivity {
+public class FakeRotationActivity extends FakeLegacyRotationActivity {
+    public SurfaceControl fixed;
+    public SurfaceControl getFixedRotationLeash() { return fixed; }
+}
+
+class FakeLegacyRotationActivity {
     public static class Parent {
         public boolean transition;
+        public int transitionQueries;
+        public Object mTransitionController = new Object();
         public Parent parent;
         public Configuration configuration=new Configuration();
-        public boolean inTransition() { return transition; }
+        public boolean inTransition() {
+            transitionQueries++;
+            java.util.Objects.requireNonNull(mTransitionController);
+            return transition;
+        }
         public Parent getParent() { return parent; }
         public Configuration getConfiguration() { return configuration; }
     }
@@ -23,26 +34,34 @@ public class FakeRotationActivity {
         public Rect getBounds() { return bounds; }
     }
     public static class State {
-        public List<FakeRotationActivity> mAssociatedTokens=new ArrayList<>();
+        public List<FakeLegacyRotationActivity> mAssociatedTokens=new ArrayList<>();
     }
     public WindowManagerService mWmService=new WindowManagerService();
     public SurfaceAnimator mSurfaceAnimator=new SurfaceAnimator();
     public int mLastLayer=7, commits, finishes, configurations, ensured;
     public boolean transition, detached;
+    public int transitionQueries;
+    public Object mTransitionController = new Object();
     public WindowState window=new WindowState();
     public Task task=new Task();
-    public SurfaceControl surface=new SurfaceControl(), parentSurface=new SurfaceControl(), fixed;
+    public SurfaceControl surface=new SurfaceControl(), parentSurface=new SurfaceControl();
+    private SurfaceControl mFixedRotationTransformLeash;
     public SurfaceControl.Transaction transaction=new SurfaceControl.Transaction();
     public State mFixedRotationTransformState;
     public Runnable finishCallback;
-    public FakeRotationActivity() { surface.parent=parentSurface; }
+    public Object activityRecord=this;
+    public FakeLegacyRotationActivity() { surface.parent=parentSurface; }
+    public void setLegacyLeash(SurfaceControl leash) { mFixedRotationTransformLeash=leash; }
     public WindowState findMainWindow() { return window; }
-    public boolean inTransition() { return transition; }
+    public boolean inTransition() {
+        transitionQueries++;
+        java.util.Objects.requireNonNull(mTransitionController);
+        return transition;
+    }
     public Task getTask() { return task; }
     public Parent getParent() { return detached?null:task; }
     public SurfaceControl getParentSurfaceControl() { return parentSurface; }
     public SurfaceControl getSurfaceControl() { return surface; }
-    public SurfaceControl getFixedRotationLeash() { return fixed; }
     public SurfaceControl.Builder makeSurface() { return new SurfaceControl.Builder(); }
     public SurfaceControl.Transaction getPendingTransaction() { return transaction; }
     public SurfaceControl.Transaction getSyncTransaction() { return transaction; }
@@ -51,9 +70,9 @@ public class FakeRotationActivity {
         finishes++; finishCallback=callback;
         State state=mFixedRotationTransformState;
         if (callback!=null) callback.run();
-        for (FakeRotationActivity token:state.mAssociatedTokens) token.mFixedRotationTransformState=null;
+        for (FakeLegacyRotationActivity token:state.mAssociatedTokens) token.mFixedRotationTransformState=null;
     }
     public void onConfigurationChanged(Configuration c) { configurations++; }
-    public FakeRotationActivity asActivityRecord() { return this; }
+    public Object asActivityRecord() { return activityRecord; }
     public boolean ensureActivityConfiguration() { ensured++; return true; }
 }

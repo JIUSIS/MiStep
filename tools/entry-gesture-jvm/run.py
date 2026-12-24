@@ -39,37 +39,70 @@ files = {
 'android/view/WindowManager.java': '''package android.view;public class WindowManager {public Display display=new Display();public Display getDefaultDisplay(){return display;}
  public static class LayoutParams {public static final int TYPE_STATUS_BAR=2000;public int type=TYPE_STATUS_BAR;public String title="StatusBar";public CharSequence getTitle(){return title;}}}''',
 'android/view/Choreographer.java': 'package android.view;public class Choreographer {public static Choreographer getInstance(){return new Choreographer();}}',
+'android/view/ViewConfiguration.java': 'package android.view;public class ViewConfiguration {public static ViewConfiguration get(android.content.Context c){return new ViewConfiguration();}public int getScaledTouchSlop(){return 22;}}',
 'android/view/InputDevice.java': 'package android.view;public class InputDevice {public static final int SOURCE_TOUCHSCREEN=4098;}',
 'android/view/MotionEvent.java': '''package android.view;public class MotionEvent {
  public static final int ACTION_DOWN=0,ACTION_UP=1,ACTION_MOVE=2,ACTION_CANCEL=3,ACTION_POINTER_DOWN=5,ACTION_POINTER_UP=6;
- public int action,display,count=1;public float x,y,x1,y1;public long time;public MotionEvent(int a,float x,float y,long t){action=a;this.x=x;this.y=y;time=t;}
+ public int action,display,count=1;public float x,y,x1,y1;public long time,down;public MotionEvent(int a,float x,float y,long t){action=a;this.x=x;this.y=y;time=t;}
  public int getActionMasked(){return action;}public int getDisplayId(){return display;}public int getPointerId(int i){return 7+i*5;}
- public int getPointerCount(){return count;}public boolean isFromSource(int s){return true;}public float getRawX(){return x;}public float getRawY(){return y;}public float getRawX(int i){return i==0?x:x1;}public float getRawY(int i){return i==0?y:y1;}public long getEventTime(){return time;}}''',
+ public int getPointerCount(){return count;}public boolean isFromSource(int s){return true;}public float getRawX(){return x;}public float getRawY(){return y;}public float getRawX(int i){return i==0?x:x1;}public float getRawY(int i){return i==0?y:y1;}public long getDownTime(){return down;}public long getEventTime(){return time;}}''',
 'de/robv/android/xposed/XposedHelpers.java': '''package de.robv.android.xposed;import java.lang.reflect.*;public class XposedHelpers {
- public static XC_MethodHook hook,panelHook;public static Object findAndHookMethod(String n,ClassLoader c,String m,Object...a){if(m.equals("handleMessage"))hook=(XC_MethodHook)a[a.length-1];else if(m.equals("onShadeOrQsExpanded"))panelHook=(XC_MethodHook)a[a.length-1];return null;}
+ public static XC_MethodHook hook,panelHook,legacyCenterHook,legacyMotionHook;public static Object findAndHookMethod(String n,ClassLoader c,String m,Object...a){if(m.equals("handleMessage"))hook=(XC_MethodHook)a[a.length-1];else if(m.equals("onShadeOrQsExpanded"))panelHook=(XC_MethodHook)a[a.length-1];else if(n.endsWith("MiuiPhoneStatusBarView")&&m.equals("handleEvent")&&a[0]==android.view.MotionEvent.class)legacyMotionHook=(XC_MethodHook)a[a.length-1];return null;}
+ public static Object findAndHookMethod(Class<?> owner,String n,Object...a){
+  if(owner.getName().equals("com.android.systemui.controlcenter.phone.ControlPanelWindowManager")
+      &&n.equals("onExpandChange")&&a[0]==boolean.class)legacyCenterHook=(XC_MethodHook)a[a.length-1];
+  return null;}
+ public static Class<?> findClassIfExists(String n,ClassLoader c){return null;}
  public static int getIntField(Object o,String n){try{return o.getClass().getField(n).getInt(o);}catch(Exception e){throw new RuntimeException(e);}}
+ public static boolean getBooleanField(Object o,String n){try{return o.getClass().getField(n).getBoolean(o);}catch(Exception e){throw new RuntimeException(e);}}
  public static Class<?>findClass(String n,ClassLoader c){try{return Class.forName(n,true,c);}catch(Exception e){throw new RuntimeException(e);}}
+ public static Field findField(Class<?> c,String n){try{return c.getField(n);}catch(Exception e){throw new RuntimeException(e);}}
+ public static Method findMethodExactIfExists(Class<?> c,String n,Object...params){
+  Class<?>[] types=new Class<?>[params.length];for(int i=0;i<params.length;i++)types[i]=(Class<?>)params[i];
+  try{return c.getMethod(n,types);}catch(NoSuchMethodException missing){return null;}}
  public static Object newInstance(Class<?>c,Object...a){try{return c.getConstructors()[0].newInstance(a);}catch(Exception e){throw new RuntimeException(e);}}
  public static Object getObjectField(Object o,String n){try{return o.getClass().getField(n).get(o);}catch(Exception e){throw new RuntimeException(e);}}
  public static Object callMethod(Object o,String n,Object...a){try{for(var m:o.getClass().getMethods())if(m.getName().equals(n)&&m.getParameterCount()==a.length)return m.invoke(o,a);throw new NoSuchMethodException(n);}catch(Exception e){throw new RuntimeException(e);}}}''',
-'com/android/systemui/shared/system/InputChannelCompat.java': 'package com.android.systemui.shared.system;public class InputChannelCompat {public interface InputEventListener {void onInputEvent(Object e);}}',
+'android/view/InputChannel.java': 'package android.view;public class InputChannel {public Object owner;}',
+'com/android/systemui/shared/system/InputChannelCompat.java': '''package com.android.systemui.shared.system;
+import android.os.Looper;import android.view.Choreographer;import android.view.InputChannel;
+public class InputChannelCompat {
+ public interface InputEventListener {void onInputEvent(Object e);}
+ public static class InputEventReceiver {
+  public final InputMonitorCompat.Receiver mReceiver;
+  public InputEventReceiver(InputChannel channel,Looper looper,Choreographer clock,InputEventListener listener) {
+   if(Boolean.getBoolean("mistep.failReceiver"))throw new IllegalStateException("native receiver failed");
+   InputMonitorCompat monitor=(InputMonitorCompat)channel.owner;
+   monitor.listener=listener;mReceiver=monitor.receiver;
+  }
+ }
+}''',
 'com/android/systemui/shared/system/InputMonitorCompat.java': '''package com.android.systemui.shared.system;public class InputMonitorCompat {
- public static InputMonitorCompat latest;public InputChannelCompat.InputEventListener listener;public Platform mInputMonitor=new Platform();
- public Receiver receiver=new Receiver();public static class Receiver {public boolean batching=true;public void setBatchingEnabled(boolean b){batching=b;}}
+ public static InputMonitorCompat latest;public InputChannelCompat.InputEventListener listener;public final Platform mInputMonitor=new Platform();
+ public Receiver receiver=new Receiver();public static class Receiver {public boolean batching=true;public void setBatchingEnabled(boolean b){batching=b;}public void dispose(){}}
  public static class LegacyReceiver {public Receiver mReceiver;public LegacyReceiver(Receiver r){mReceiver=r;}}
- public InputMonitorCompat(String name,int display){latest=this;}public Object getInputReceiver(Object l,Object c,InputChannelCompat.InputEventListener p){listener=p;return Boolean.getBoolean("mistep.legacyReceiver")?new LegacyReceiver(receiver):receiver;}
- public static class Platform {public int claims;public void pilferPointers(){claims++;}}}''',
+ public InputMonitorCompat(String name,int display){latest=this;mInputMonitor.channel.owner=this;}
+ public Object getInputReceiver(android.os.Looper l,android.view.Choreographer c,InputChannelCompat.InputEventListener p){listener=p;return Boolean.getBoolean("mistep.legacyReceiver")?new LegacyReceiver(receiver):receiver;}
+ public static class Platform {
+  final android.view.InputChannel channel=new android.view.InputChannel();
+  public int claims,disposals;
+  public android.view.InputChannel getInputChannel(){return channel;}
+  public void pilferPointers(){claims++;}
+  public void dispose(){disposals++;}
+ }}''',
 'com/jiusis/mistep/MiStepEntryGuard.java': 'package com.jiusis.mistep;final class MiStepEntryGuard {static boolean open=true;static boolean canOpen(Object c){return open;}}',
 'com/jiusis/mistep/DeviceProfile.java': 'package com.jiusis.mistep;final class DeviceProfile {static boolean tablet;static boolean isTablet(Object c){return tablet;}}',
 'com/jiusis/mistep/WorkspaceSettingsClient.java': '''package com.jiusis.mistep;import java.util.function.Consumer;
 final class WorkspaceSettingsClient {static WorkspaceOptions initial=WorkspaceOptions.DEFAULT;static Consumer<WorkspaceOptions> changed;
  WorkspaceSettingsClient(Object context,Object handler,Consumer<WorkspaceOptions> callback){changed=callback;callback.accept(initial);}}''',
 'com/jiusis/mistep/MiStepHost.java': '''package com.jiusis.mistep;final class MiStepHost {
+static void onNavigationTouch(android.view.MotionEvent e){}
  static boolean active,ready=true;static Object token;static int dismissed,dismissMoves,dismissEnds,dismissCancels;static int began,moved,ended,cancelled;static float displacement;
  static Object topDismissToken(){return ready?token:null;}static boolean beginTopDismiss(float dx,Object t){dismissed++;return ready&&t==token;}
  static int backs;static void requestTopBack(Object token){backs++;}
  static void moveTopDismiss(float d){dismissMoves++;displacement=d;}static void endTopDismiss(boolean c){dismissEnds++;if(c)dismissCancels++;}
  static Boolean pendingRight;static boolean hostSceneActive(){return active;}static void setPendingMainSide(boolean r){pendingRight=r;}
+ static void observeContentTouch(android.view.MotionEvent event){}
  static int topGestureHeight(){return ready?622:0;}static boolean beginTopGesture(){began++;return ready;}
  static int[] bounds;static int direction;
  static int[] topGestureBounds(){return !ready?null:bounds!=null?bounds:new int[]{0,0,1080,622};}
@@ -94,6 +127,105 @@ public class EntryGestureRegression {
   var p=new XC_MethodHook.MethodHookParam();p.args=new Object[]{expanded};
   var f=XposedHelpers.panelHook.getClass().getDeclaredMethod("beforeHookedMethod",XC_MethodHook.MethodHookParam.class);f.setAccessible(true);f.invoke(XposedHelpers.panelHook,p);
  }
+ static void legacyCenter(boolean expanded)throws Throwable {
+  var p=new XC_MethodHook.MethodHookParam();p.args=new Object[]{expanded};
+  XposedHelpers.legacyCenterHook.after(p);
+ }
+ static void verifyMiui14RightCorner()throws Throwable {
+  Build.VERSION.SDK_INT=33;
+  MiStepStatusBar.install(EntryGestureRegression.class.getClassLoader());
+  check(XposedHelpers.legacyCenterHook!=null&&MiStepStatusBar.tracksLegacyRightCorner(),
+    "MIUI 14 right corner requires the real boolean visibility callback");
+  legacyCenter(false);
+  reset(0,1080,2460);
+  event(0,1028,72-2);legacyCenter(true);
+  event(2,1000,70);event(2,884,70);
+  untouched("right horizontal sweep while the native window is tracking");
+  legacyCenter(false);event(1,742,70);Handler.drain();
+  check(opened==1&&InputMonitorCompat.latest.mInputMonitor.claims==1
+     &&Boolean.FALSE.equals(MiStepHost.pendingRight),"closed native window releases the rightward corner stream to main-left once");
+  for(int gate=0;gate<6;gate++){
+   reset(0,1080,2460);
+   if(gate==0)legacyCenter(true);
+   event(0,1028,70);legacyCenter(true);
+   event(2,884,gate==1?155:70);
+   if(gate==3){panel(true);panel(false);}
+   if(gate==4){fullscreen(true);fullscreen(false);}
+   if(gate==5)event(3,884,70);
+   if(gate!=2)legacyCenter(false);
+   event(1,742,70);Handler.drain();
+   untouched("MIUI 14 right corner preserves native/invalid input "+gate);
+   legacyCenter(false);
+  }
+  reset(0,1080,2460);
+  event(0,1028,70);legacyCenter(true);event(2,884,70);
+  legacyCenter(false);event(1,742,70);legacyCenter(true);legacyCenter(false);Handler.drain();
+  check(opened==0,"native center reopened before delayed MIUI 14 entry");
+  reset(0,1080,2460);
+  event(0,52,70);legacyCenter(true);event(2,190,70);
+  legacyCenter(false);event(1,338,70);Handler.drain();
+  untouched("left corner does not ignore control-center visibility changes");
+  reset(0,1080,2460);swipe(false);
+  check(opened==1&&InputMonitorCompat.latest.mInputMonitor.claims==1
+     &&Boolean.TRUE.equals(MiStepHost.pendingRight),"normal MIUI 14 left corner is unchanged");
+ }
+ public static class NativeStatusView {
+  public boolean mUseControlCenter=true,mMotionToControlCenter=true;
+ }
+ static boolean suppressPanel(NativeStatusView view,MotionEvent e)throws Throwable {
+  var p=new XC_MethodHook.MethodHookParam();p.thisObject=view;p.args=new Object[]{e};
+  XposedHelpers.legacyMotionHook.before(p);
+  return Boolean.TRUE.equals(p.result);
+ }
+ static MotionEvent panelEvent(int action,float x,float y,long down,int dt) {
+  var event=new MotionEvent(action,x,y,down+dt);event.down=down;return event;
+ }
+ static void verifyMiui14PanelRouting()throws Throwable {
+  var field=HotZoneGesture.class.getDeclaredField("instance");field.setAccessible(true);
+  var install=HotZoneGesture.class.getDeclaredMethod("installLegacyPanelRouting",ClassLoader.class);
+  install.setAccessible(true);install.invoke(field.get(null),EntryGestureRegression.class.getClassLoader());
+  check(XposedHelpers.legacyMotionHook!=null,"MIUI 14 exact native status view hook not installed");
+  var view=new NativeStatusView();
+  reset(0,1080,2460);android.util.DisplayMetrics.defaultDensity=2.75f;event(0,1028,72);long down=time;
+  var spy=InputMonitorCompat.latest.listener;
+  check(!suppressPanel(view,panelEvent(0,1028,72,down,0)),"native DOWN must initialize its touch stream");
+  var inward=panelEvent(2,998,72,down,25);
+  check(suppressPanel(view,inward),"early inward MOVE still inflated the native panel");
+  check(!suppressPanel(view,panelEvent(2,998,71,down-1,25)),"different stream was affected");
+  var multi=panelEvent(2,998,72,down,25);multi.count=2;
+  check(!suppressPanel(view,multi),"multi-pointer movement must pass through");
+  check(!suppressPanel(view,panelEvent(2,1035,72,down,25)),"outward jitter must pass through");
+  check(!suppressPanel(view,panelEvent(2,1010,72,down,25)),"sub-slop jitter must pass through");
+  check(!suppressPanel(view,panelEvent(2,997,100,down,40)),"diagonal pull must reach the panel");
+  check(!suppressPanel(view,panelEvent(2,1028,190,down,40)),"vertical pull must reach the panel");
+  check(!suppressPanel(view,panelEvent(2,998,72,down,501)),"stale touch was affected");
+  view.mUseControlCenter=false;
+  check(!suppressPanel(view,inward),"classic notification style must pass through");
+  view.mUseControlCenter=true;view.mMotionToControlCenter=false;
+  check(!suppressPanel(view,inward),"native notifications path must pass through");
+  view.mMotionToControlCenter=true;legacyCenter(true);
+  check(!suppressPanel(view,inward),"visible control center must receive all moves");
+  legacyCenter(false);
+  spy.onInputEvent(inward);
+  var sweep=panelEvent(2,787,72,down,200);
+  var hookSweep=panelEvent(2,787,72,down,199);
+  check(suppressPanel(view,hookSweep),"legacy routing must consume the inward MOVE");
+  spy.onInputEvent(sweep);
+  check(InputMonitorCompat.latest.mInputMonitor.claims==1,
+      "consumed legacy panel move claims right-corner sweep before UP");
+  var up=panelEvent(1,742,72,down,245);
+  check(!suppressPanel(view,up),"native UP must settle its touch stream");
+  check(!suppressPanel(view,panelEvent(3,787,72,down,240)),"native CANCEL must settle its touch stream");
+  spy.onInputEvent(up);Handler.drain();
+  check(opened==1&&InputMonitorCompat.latest.mInputMonitor.claims==1
+      &&Boolean.FALSE.equals(MiStepHost.pendingRight),"inward routing must open main-left once");
+  reset(0,1080,2460);MiStepEntryGuard.open=false;event(0,1028,72);
+  check(!suppressPanel(view,panelEvent(2,998,72,time,25)),"locked DOWN must not redirect native panel motion");
+  reset(0,1080,2460);event(0,52,72);
+  check(!suppressPanel(view,panelEvent(2,95,72,time,25)),"left corner must not redirect native panel motion");
+  reset(0,1080,2460);event(0,1028,72);down=time;event(3,1010,72);
+  check(!suppressPanel(view,panelEvent(2,998,72,down,120)),"cancelled stream must not redirect native panel motion");
+ }
  static void event(int action,float x,float y){InputMonitorCompat.latest.listener.onInputEvent(new MotionEvent(action,x,y,time+=100));}
  static void two(int action,float y){MotionEvent e=new MotionEvent(action,300,y,time+=70);e.count=2;e.x1=650;e.y1=y;InputMonitorCompat.latest.listener.onInputEvent(e);}
  static void horizontal(int action,float x,float x1){MotionEvent e=new MotionEvent(action,x,300,time+=70);e.count=2;e.x1=x1;e.y1=300;InputMonitorCompat.latest.listener.onInputEvent(e);}
@@ -106,9 +238,27 @@ public class EntryGestureRegression {
  }
  static void swipe(boolean right){int w=ctx.wm.display.width;event(0,right?w-20:20,30);event(2,right?w-100:100,30);event(1,right?w-100:100,30);Handler.drain();}
  static void untouched(String why){check(opened==0,why+" opened MiStep");check(InputMonitorCompat.latest.mInputMonitor.claims==0,why+" stole original input");}
- public static void main(String[]args)throws Exception{
+ static void verifyInlinedMonitorFailure() {
+  ClassLoader loader=new ClassLoader(EntryGestureRegression.class.getClassLoader()){
+   @Override protected Class<?> loadClass(String name,boolean resolve) throws ClassNotFoundException {
+    if(name.endsWith("InputChannelCompat$InputEventReceiver"))throw new ClassNotFoundException(name);
+    return super.loadClass(name,resolve);
+   }
+  };
+  Context noReceiver=new Context(){@Override public ClassLoader getClassLoader(){return loader;}};
+  HotZoneGesture.install(noReceiver,()->{throw new AssertionError("unavailable spy opened MiStep");});
+  check(InputMonitorCompat.latest==null&&!HotZoneGesture.isAttached(),"must resolve receiver before registering the spy");
+  System.setProperty("mistep.failReceiver","true");
+  HotZoneGesture.install(ctx,()->{throw new AssertionError("failed spy opened MiStep");});
+  check(InputMonitorCompat.latest.mInputMonitor.disposals==1&&!HotZoneGesture.isAttached(),
+    "a failed receiver must close the real input channel once");
+  System.clearProperty("mistep.failReceiver");
+ }
+ public static void main(String[]args)throws Throwable{
+  if(Boolean.getBoolean("mistep.inlinedMonitor"))verifyInlinedMonitorFailure();
   WorkspaceSettingsClient.initial=WorkspaceOptions.DEFAULT.withEntryGesture(1);android.provider.Settings.Global.hide=1;
   MiStepStatusBar.install(EntryGestureRegression.class.getClassLoader());HotZoneGesture.install(ctx,()->opened++);
+  check(XposedHelpers.legacyMotionHook==null,"modern builds must not hook legacy status gestures");
   event(0,540,2459);event(1,700,2459);Handler.drain();
   check(opened==1&&InputMonitorCompat.latest.mInputMonitor.claims==1,"saved bottom choice loads before lazy Host creation");
   WorkspaceSettingsClient.changed.accept(WorkspaceOptions.DEFAULT);
@@ -341,6 +491,8 @@ public class EntryGestureRegression {
    HotZoneGesture.completeBottomReplay(1,replayDown,replayDown+200);
    untouched("replay validates gate "+gate);
   }
+  verifyMiui14RightCorner();
+  verifyMiui14PanelRouting();
   System.out.println("actual entry spy/native observer checks="+checks+" passed");
  }
 }'''
@@ -353,3 +505,14 @@ paths += [str(src/n) for n in ['CornerSwipe.java','BottomCenterSwipe.java','Work
 subprocess.run([str(jdk/'javac.exe'),'-encoding','UTF-8','--release','17','-cp',str(out),'-d',str(out),*paths],check=True)
 subprocess.run([str(jdk/'java.exe'),'-cp',str(out),'com.jiusis.mistep.EntryGestureRegression'],check=True)
 subprocess.run([str(jdk/'java.exe'),'-Dmistep.legacyReceiver=true','-cp',str(out),'com.jiusis.mistep.EntryGestureRegression'],check=True)
+monitor_name = 'com/android/systemui/shared/system/InputMonitorCompat.java'
+inlined = out / 'inlined-monitor' / monitor_name
+inlined.parent.mkdir(parents=True, exist_ok=True)
+inlined.write_text('\n'.join(line for line in files[monitor_name].splitlines()
+                             if 'public Object getInputReceiver(' not in line), encoding='utf-8')
+inlined_classes = out / 'inlined-monitor'
+subprocess.run([str(jdk/'javac.exe'), '-encoding', 'UTF-8', '--release', '17', '-cp', str(out),
+                '-d', str(inlined_classes), str(inlined)], check=True)
+subprocess.run([str(jdk/'java.exe'), '-Dmistep.inlinedMonitor=true',
+                '-cp', os.pathsep.join([str(inlined_classes), str(out)]),
+                'com.jiusis.mistep.EntryGestureRegression'], check=True)

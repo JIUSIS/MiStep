@@ -26,10 +26,17 @@ final class MiStepStatusBar {
     private static boolean nativeStateKnown;
     private static int nativeWindowState;
     private static boolean nativeTopAppHidesStatusBar;
+    private static boolean nativeTopAppPolicyKnown;
     private static boolean nativeTransientStatusBar;
     private static boolean nativePanelExpanded;
+    private static boolean nativeShadeExpanded;
+    private static boolean nativeQsExpanded;
+    private static boolean legacyCenterExpanded;
+    private static boolean legacyCenterVisibilityObserved;
     private static long cornerContext;
+    private static long legacyCenterChanges;
     private static WeakReference<Object> nativeControlCenter = new WeakReference<>(null);
+    private static WeakReference<Object> legacyControlCenter = new WeakReference<>(null);
     private static WeakReference<Object> nativeShadeContext = new WeakReference<>(null);
     private final Handler main;
     private final Consumer<String> log;
@@ -45,29 +52,44 @@ final class MiStepStatusBar {
 
     static void install(ClassLoader loader) {
         try {
+            // 常量编号按运行时反射读取，Android 14–17 漂移时仍能准入手势。
+            StatusBarMessages.Values resolved;
+            try {
+                resolved = StatusBarMessages.resolve(XposedHelpers.findClass(
+                        "com.android.systemui.statusbar.CommandQueue", loader));
+            } catch (Throwable missing) {
+                XposedBridge.log("MiStep: CommandQueue constants unavailable; using known defaults");
+                resolved = StatusBarMessages.resolve((Class<?>) null);
+            }
+            final StatusBarMessages.Values messages = resolved;
+            if (!messages.complete)
+                XposedBridge.log("MiStep: CommandQueue message constants fall back to known defaults");
             // Observe the same main-thread command as the OEM callbacks. Never change
             // native insets visibility, control targets or the application's animation.
             XposedHelpers.findAndHookMethod("com.android.systemui.statusbar.CommandQueue$H", loader,
                     "handleMessage", Message.class, new XC_MethodHook() {
                         @Override protected void beforeHookedMethod(MethodHookParam p) {
                             Message message = (Message) p.args[0];
-                            if ((message.what & 0xffff0000) == 786432
+                            if ((message.what & 0xffff0000) == messages.setWindowState
                                     && message.obj instanceof Integer state)
                                 nativeWindowStateChanged(message.arg1, message.arg2, state);
-                            else if ((message.what & 0xffff0000) == (37 << 16)) {
+                            else if ((message.what & 0xffff0000) == messages.topAppWindowChanged) {
                                 boolean hidden=message.arg1!=0;
+                                nativeTopAppPolicyKnown=true;
                                 if(hidden!=nativeTopAppHidesStatusBar) {
                                     nativeTransientStatusBar=false;
                                     cornerContext++;
                                 }
                                 nativeTopAppHidesStatusBar=hidden;
-                            } else if (((message.what & 0xffff0000) == (48 << 16)
-                                    || (message.what & 0xffff0000) == (49 << 16)) && message.obj != null) {
+                                MiStepStatusBar bar=current;
+                                if(bar!=null&&!bar.lease.owns(bar.activeOwner)) bar.nativePolicyChanged();
+                            } else if (((message.what & 0xffff0000) == messages.showTransient
+                                    || (message.what & 0xffff0000) == messages.abortTransient) && message.obj != null) {
                                 try {
                                     int display=XposedHelpers.getIntField(message.obj,"argi1");
                                     int types=XposedHelpers.getIntField(message.obj,"argi2");
                                     if(display==Display.DEFAULT_DISPLAY && (types & 1)!=0)
-                                        nativeTransientStatusBar=(message.what & 0xffff0000)==(48 << 16);
+                                        nativeTransientStatusBar=(message.what & 0xffff0000)==messages.showTransient;
                                 } catch(Throwable unsupported) {nativeTransientStatusBar=false;}
                             }
                         }
@@ -76,26 +98,65 @@ final class MiStepStatusBar {
             XposedBridge.log("MiStep: native status window observer unavailable: " + error);
         }
         try {
-            XposedHelpers.findAndHookMethod("com.android.systemui.shade.NotificationShadeWindowControllerImpl",loader,
-                    "onShadeOrQsExpanded",Boolean.class,new XC_MethodHook() {
-                        @Override protected void beforeHookedMethod(MethodHookParam p) {
-                            boolean expanded=Boolean.TRUE.equals(p.args[0]);
-                            if(expanded!=nativePanelExpanded)cornerContext++;
-                            nativePanelExpanded=expanded;
-                            try { nativeShadeContext = new WeakReference<>(
-                                    XposedHelpers.getObjectField(p.thisObject, "mContext")); }
-                            catch (Throwable ignored) {}
-                        }
-                        @Override protected void afterHookedMethod(MethodHookParam p) {
-                            nativePanelChanged();
-                        }
-                    });
+            String preferredWindow = "com.android.systemui.shade.NotificationShadeWindowControllerImpl";
+            Class<?> window = XposedHelpers.findClassIfExists(preferredWindow, loader);
+            if (window == null) window = XposedHelpers.findClassIfExists(
+                    "com.android.systemui.statusbar.phone.NotificationShadeWindowControllerImpl", loader);
+            XC_MethodHook expandedHook = new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    boolean expanded=Boolean.TRUE.equals(p.args[0]);
+                    if(expanded!=nativePanelExpanded)cornerContext++;
+                    nativePanelExpanded=expanded;
+                    nativeShadeExpanded=expanded;
+                    nativeQsExpanded=expanded;
+                    try { nativeShadeContext = new WeakReference<>(
+                            XposedHelpers.getObjectField(p.thisObject, "mContext")); }
+                    catch (Throwable ignored) {}
+                }
+                @Override protected void afterHookedMethod(MethodHookParam p) {
+                    nativePanelChanged();
+                }
+            };
+            if (window != null && hasMethod(window, "onShadeOrQsExpanded", 1)) {
+                XposedBridge.hookAllMethods(window, "onShadeOrQsExpanded", expandedHook);
+            } else if (window == null) {
+                // Keep the Xposed lookup lazy for ROMs whose framework class is
+                // provided only after SystemUI finishes loading.
+                XposedHelpers.findAndHookMethod(preferredWindow, loader,
+                        "onShadeOrQsExpanded", Boolean.class, expandedHook);
+            } else {
+                java.util.function.Function<Boolean, XC_MethodHook> panelHook = panel -> new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        boolean expanded=Boolean.TRUE.equals(p.args[0]);
+                        if (panel) nativeShadeExpanded = expanded;
+                        else nativeQsExpanded = expanded;
+                        boolean combined = nativeShadeExpanded || nativeQsExpanded;
+                        if (combined != nativePanelExpanded) cornerContext++;
+                        nativePanelExpanded = combined;
+                        try { nativeShadeContext = new WeakReference<>(
+                                XposedHelpers.getObjectField(p.thisObject, "mContext")); }
+                        catch (Throwable ignored) {}
+                    }
+                    @Override protected void afterHookedMethod(MethodHookParam p) {
+                        nativePanelChanged();
+                    }
+                };
+                if (hasMethod(window, "setPanelExpanded", 1))
+                    XposedBridge.hookAllMethods(window, "setPanelExpanded", panelHook.apply(true));
+                if (hasMethod(window, "setQsExpanded", 1))
+                    XposedBridge.hookAllMethods(window, "setQsExpanded", panelHook.apply(false));
+            }
         } catch(Throwable error) {
             XposedBridge.log("MiStep: native panel expansion observer unavailable: "+error);
         }
         try {
-            XposedBridge.hookAllConstructors(XposedHelpers.findClass(
-                    "com.miui.systemui.controlcenter.ControlCenterImpl", loader), new XC_MethodHook() {
+            Class<?> center = XposedHelpers.findClassIfExists(
+                    "com.miui.systemui.controlcenter.ControlCenterImpl", loader);
+            if (center == null) {
+                installLegacyCenter(loader);
+                return;
+            }
+            XposedBridge.hookAllConstructors(center, new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam p) {
                     nativeControlCenter = new WeakReference<>(p.thisObject);
                 }
@@ -112,9 +173,52 @@ final class MiStepStatusBar {
         }
     }
 
+    private static void installLegacyCenter(ClassLoader loader) {
+        XposedBridge.hookAllConstructors(XposedHelpers.findClass(
+                "com.android.systemui.controlcenter.policy.ControlCenterControllerImpl", loader), new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam p) {
+                if (!p.hasThrowable()) legacyControlCenter = new WeakReference<>(p.thisObject);
+            }
+        });
+        Class<?> manager = XposedHelpers.findClass(
+                "com.android.systemui.controlcenter.phone.ControlPanelWindowManager", loader);
+        boolean reportsVisibility = android.os.Build.VERSION.SDK_INT == 33
+                && XposedHelpers.findMethodExactIfExists(manager, "onExpandChange", boolean.class) != null;
+        // MIUI 14's integer callbacks also report intermediate navigation-bar states.
+        XposedHelpers.findAndHookMethod(manager, reportsVisibility ? "onExpandChange" : "onExpandChanged",
+                reportsVisibility ? boolean.class : int.class, new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam p) {
+                if (p.hasThrowable()) return;
+                boolean expanded = reportsVisibility ? Boolean.TRUE.equals(p.args[0])
+                        : !Integer.valueOf(0).equals(p.args[0]);
+                if (expanded != legacyCenterExpanded) {
+                    cornerContext++;
+                    if (reportsVisibility) legacyCenterChanges++;
+                }
+                legacyCenterExpanded = expanded;
+                MiStepInputTrace.cornerDecision("legacy-center=" + expanded);
+                nativePanelChanged();
+            }
+        });
+        if (reportsVisibility) XposedBridge.hookAllMethods(manager, "onExpandChanged", new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam p) {
+                // A native swap still waits for the plugin's settled collapse state.
+                if (!p.hasThrowable()) nativePanelChanged();
+            }
+        });
+        legacyCenterVisibilityObserved = reportsVisibility;
+    }
+
     private static void nativePanelChanged() {
         MiStepStatusBar bar = current;
         if (bar != null && bar.activeOwner != null) bar.main.post(bar.panels::changed);
+    }
+
+    private static boolean hasMethod(Class<?> type, String name, int count) {
+        for (Class<?> c = type; c != null; c = c.getSuperclass())
+            for (java.lang.reflect.Method method : c.getDeclaredMethods())
+                if (method.getName().equals(name) && method.getParameterCount() == count) return true;
+        return false;
     }
 
     private SwapPanelLease.Panel nativePanel() {
@@ -142,6 +246,22 @@ final class MiStepStatusBar {
             try { if (panel.expanded() || !nativePanelExpanded) return panel; }
             catch (Throwable error) { log.accept("native control-center state unavailable: " + error); return panel; }
         }
+        Object oldCenter = legacyControlCenter.get();
+        if (oldCenter != null) {
+            SwapPanelLease.Panel panel = new SwapPanelLease.Panel() {
+                public Object identity() { return oldCenter; }
+                public boolean expanded() { return !collapsed(); }
+                public void collapse() { XposedHelpers.callMethod(oldCenter, "collapseControlCenter", true, false); }
+                public boolean collapsed() { return Boolean.TRUE.equals(XposedHelpers.callMethod(oldCenter, "isCollapsed")); }
+                public void expand() {
+                    // expandNotificationPanelWithAnimation 打开的是通知栏。
+                    Object control = XposedHelpers.callMethod(XposedHelpers.getObjectField(oldCenter, "controlCenter"), "get");
+                    XposedHelpers.callMethod(control, "animateExpandSettingsPanel", (Object) null);
+                }
+            };
+            try { if (panel.expanded() || !nativePanelExpanded) return panel; }
+            catch (Throwable error) { log.accept("legacy control-center state unavailable: " + error); return panel; }
+        }
         Object context = nativeShadeContext.get();
         if (context == null || !nativePanelExpanded) return null;
         return new SwapPanelLease.Panel() {
@@ -160,7 +280,7 @@ final class MiStepStatusBar {
     }
 
     static boolean allowsCornerGesture(int width, int height, boolean tablet) {
-        if(width<=0 || height<=0 || nativePanelExpanded
+        if(width<=0 || height<=0 || nativePanelExpanded || legacyCenterExpanded
                 || nativeStateKnown && nativeWindowState!=0)return false;
         if(nativeTransientStatusBar)return nativeStateKnown && nativeWindowState==0;
         return (tablet || height>width) && !nativeTopAppHidesStatusBar;
@@ -168,19 +288,29 @@ final class MiStepStatusBar {
 
     static long cornerGestureContext() { return cornerContext; }
 
+    static boolean tracksLegacyRightCorner() { return legacyCenterVisibilityObserved; }
+
+    static long legacyRightCornerContext() { return cornerContext - legacyCenterChanges; }
+
+    static boolean keepsLegacyRightCorner(long admittedContext) {
+        return admittedContext == legacyRightCornerContext() && !nativePanelExpanded;
+    }
+
+    static boolean cornerPanelsClosed() { return !nativePanelExpanded && !legacyCenterExpanded; }
+
     static boolean allowsBottomGesture(int width, int height, boolean tablet) {
-        return width > 0 && height > 0 && (tablet || height > width) && !nativePanelExpanded;
+        return width > 0 && height > 0 && (tablet || height > width) && !nativePanelExpanded && !legacyCenterExpanded;
     }
 
     /** The bar may retract during the same admitted swipe; a new DOWN still needs it. */
     static boolean keepsCornerGesture(long admittedContext) {
-        return admittedContext==cornerContext && !nativePanelExpanded;
+        return admittedContext==cornerContext && cornerPanelsClosed();
     }
 
     static String cornerStateForTrace() {
         return "known="+nativeStateKnown+" window="+nativeWindowState
                 +" fullscreen="+nativeTopAppHidesStatusBar+" transient="+nativeTransientStatusBar
-                +" panel="+nativePanelExpanded+" context="+cornerContext;
+                +" panel="+(nativePanelExpanded || legacyCenterExpanded)+" context="+cornerContext;
     }
 
     static void nativeWindowStateChanged(int display, int window, int state) {
@@ -195,12 +325,29 @@ final class MiStepStatusBar {
         if (state == 0) {
             for (View view : new ArrayList<>(bar.nativeHidden.keySet()))
                 bar.restoreBar(view, bar.nativeHidden.get(view));
-        } else {
-            for (View view : new ArrayList<>(bar.fades.keySet())) {
-                Fade fade = bar.fades.get(view);
-                if (fade != null && fade.target != 0f && isNativeStatusBar(view))
-                    bar.holdNativeHidden(view, fade.target);
-            }
+        } else if (!nativeTopAppPolicyKnown || nativeTopAppHidesStatusBar) {
+            // 只有策略未知或主应用真沉浸时才跟随瞬时 native 隐藏；普通主应用翻边的
+            // native 状态抖动不能取消已经开始的淡回。
+            bar.deferFadesForNativeHidden();
+        }
+    }
+
+    /** Apply the latest top-app hide policy to bars already deferred or fading in. */
+    private void nativePolicyChanged() {
+        if (!nativeTopAppHidesStatusBar) {
+            // 明确非沉浸：解除因策略未知/旧沉浸状态而暂扣的真实状态栏，恢复柔和淡入。
+            for (View view : new ArrayList<>(nativeHidden.keySet()))
+                restoreBar(view, nativeHidden.get(view));
+        } else if (nativeStateKnown && nativeWindowState != 0) {
+            deferFadesForNativeHidden();
+        }
+    }
+
+    private void deferFadesForNativeHidden() {
+        for (View view : new ArrayList<>(fades.keySet())) {
+            Fade fade = fades.get(view);
+            if (fade != null && fade.target != 0f && isNativeStatusBar(view))
+                holdNativeHidden(view, fade.target);
         }
     }
 
@@ -229,7 +376,7 @@ final class MiStepStatusBar {
         lease.begin(ticket, () -> {
             try { WindowRootsCompat.remove(listener); }
             catch (Throwable error) { log.accept("status bar listener removal: " + error); }
-        }, () -> { try { expire.run(); } finally { finish(ticket); } });
+        }, () -> { try { if (expire != null) expire.run(); } finally { finish(ticket); } });
         panels.begin(ticket, nativePanel());
         try {
             WindowRootsCompat.add(main::post, listener);
@@ -289,7 +436,8 @@ final class MiStepStatusBar {
 
     private void restoreBar(View view, float target) {
         if (!immediateRestore && target != 0f && isNativeStatusBar(view)
-                && nativeStateKnown && nativeWindowState != 0) {
+                && nativeStateKnown && nativeWindowState != 0
+                && (!nativeTopAppPolicyKnown || nativeTopAppHidesStatusBar)) {
             holdNativeHidden(view, target);
             return;
         }
@@ -315,6 +463,8 @@ final class MiStepStatusBar {
 
     private void includeNativeHiddenRoots(List<View> views) {
         if (!observingNativeRoots || lease.owns(activeOwner) || nativeWindowState == 0) return;
+        // 新挂载的真实状态栏也必须服从同一策略：非沉浸主应用不得被扣在隐藏态。
+        if (nativeTopAppPolicyKnown && !nativeTopAppHidesStatusBar) return;
         for (View view : views) {
             if (nativeHidden.containsKey(view)
                     || !(view.getLayoutParams() instanceof WindowManager.LayoutParams params)

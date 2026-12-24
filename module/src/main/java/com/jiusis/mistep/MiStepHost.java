@@ -39,6 +39,7 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 import de.robv.android.xposed.XposedBridge;
@@ -70,6 +71,18 @@ public final class MiStepHost {
     private static final long SIDE_PROMOTION_TIMEOUT_MS = 3500L;
 
     private static volatile MiStepHost sInstance;
+    private static final ThreadLocal<LegacyLaunchCookieOverride> legacyLaunchCookieOverride = new ThreadLocal<>();
+
+    private static final class LegacyLaunchCookieOverride {
+        final Object view;
+        final android.os.IBinder cookie;
+        final Rect bounds;
+        LegacyLaunchCookieOverride(Object view, android.os.IBinder cookie, Rect bounds) {
+            this.view = view;
+            this.cookie = cookie;
+            this.bounds = new Rect(bounds);
+        }
+    }
 
     private final Context ctx;
     private final Executor executor;
@@ -88,8 +101,23 @@ public final class MiStepHost {
     private android.widget.OverScroller sideFling;
     private Runnable sideFlingFrame;
     private boolean sideCompacting, sideDesktopRevealing;
+    /** 顶栏 ←/→ 主屏左右切换 280ms 真实 Surface 动画运行门禁。 */
+    private boolean mainSideAnimating;
+    /** 快捷栏"优先副窗"模式下，Shell 异步查主屏/等副格表面就绪期间的防重入闸。 */
+    private boolean quickLaunchRouting;
+    private MiStepLiveBackdrop mainSideBackdrop;
+    /** 顶栏 ←/→ 主动画的真实句柄，退出/锁屏必须显式 cancel() 并置空。 */
+    private android.animation.ValueAnimator mainSideAnimator;
+    private Object mainSideAnimOwner;
+    private final java.util.List<LiveSwapVisualLease> mainSideLeases = new java.util.ArrayList<>();
+    private final java.util.List<Slot> mainSideMoving = new java.util.ArrayList<>();
+    private final java.util.List<Float> mainSideBaseX = new java.util.ArrayList<>();
     private long sideRevealGeneration;
     private final java.util.IdentityHashMap<Slot, Float> sideCompactionShift = new java.util.IdentityHashMap<>();
+    /** 滚动补位期间托住真实 TaskView 下面的 Host 空槽 '+'；绝不绘制应用画面。 */
+    private MiStepLiveBackdrop sideCompactionBackdrop;
+    private final java.util.List<LiveSwapVisualLease> sideCompactionLeases = new java.util.ArrayList<>();
+    private final java.util.List<Rect> sideCompactionHintRects = new java.util.ArrayList<>();
     private float sideCompactionProgress;
     private Object sideViewport;
     private final Rect sideViewportCrop = new Rect();
@@ -108,6 +136,7 @@ public final class MiStepHost {
     private int lpY = 0;
     private boolean zoomed;
     private String lastBroadcastZoom;
+    private int lastDragSourceUser = Integer.MIN_VALUE;
     private volatile int screenW = 1080;
     private volatile int screenH = 2460;
     private final Object taskUsersLock = new Object();
@@ -129,7 +158,12 @@ public final class MiStepHost {
     private View topStripBacking;
     private View mainGapBacking;
     private Bitmap wallpaperBackdrop;
+    /** Sharp wallpaper is the glass source; the strip beneath it is softly blurred. */
+    private Bitmap clearWallpaperBackdrop;
+    private Bitmap softWallpaperBackdrop;
     private boolean wallpaperBackdropRequested;
+    private boolean wallpaperBackdropStale;
+    private int wallpaperGeneration;
     private BroadcastReceiver wallpaperReceiver;
     private BroadcastReceiver desktopIconReceiver;
     private BroadcastReceiver liveZoomReceiver;
@@ -143,6 +177,8 @@ public final class MiStepHost {
     private MiStepTopBar topBar;
     private volatile WorkspaceOptions workspaceOptions = WorkspaceOptions.DEFAULT;
     private WorkspaceSettingsClient workspaceSettings;
+    private MiStepContentDrag contentDrag;
+    private MiStepPortalSource portalSource;
     private FrameLayout topLiveClip;
     private MiStepTopTaskPane topTaskPane;
     private MiStepTopRoll topRoll;
@@ -191,7 +227,10 @@ public final class MiStepHost {
     private boolean suspendRequested;
     private final MiStepNavigationPolicy.EmptyMainGesture emptyMainGesture =
             new MiStepNavigationPolicy.EmptyMainGesture();
+    private final MiStepNavigationPolicy.GestureHold gestureHold =
+            new MiStepNavigationPolicy.GestureHold();
     private boolean landscapeSuspended;
+    private boolean resumeAfterTabletResize;
     private boolean transferBusy;
     private boolean overlayRefreshScheduled;
     private static boolean boundsHooksReady;
@@ -273,6 +312,15 @@ public final class MiStepHost {
         View carrierTapView;
         boolean carrier;
         PendingSidePromotion pendingSidePromotion;
+        // beta53：应用直接打开到副格的中心放大动画（每槽独立，可并发连续打开多个副格）。
+        boolean launchPopPending;
+        boolean launchPopDeferCompact;
+        long launchPopGeneration;
+        android.animation.ValueAnimator launchPopAnimator;
+        float launchPopFactor = 1f;
+        float launchPopAlpha = 1f;
+        MiStepLiveBackdrop launchPopBackdrop;
+        LiveSwapVisualLease launchPopLease;
 
         Slot(int index) {
             this.index = index;
@@ -346,6 +394,14 @@ public final class MiStepHost {
         if (pendingNativeObservation == observation) pendingNativeObservation = null;
     }
 
+    private final class LegacySidePrep {
+        final android.os.IBinder request = new android.os.Binder();
+        final java.util.List<Consumer<Boolean>> waiters = new java.util.ArrayList<>();
+        Runnable timeout;
+        boolean settled, ok, releaseRequested;
+        String error;
+    }
+
     private static final class Promotion {
         final Slot slot;
         final int taskId;
@@ -360,6 +416,10 @@ public final class MiStepHost {
         boolean nativeFlip;
         boolean nativeHome;
         boolean nativeCollect;
+        boolean legacyTransfer;
+        volatile boolean legacyTransferRunning;
+        volatile android.os.IBinder legacySideRequest;
+        volatile LegacySidePrep legacySidePrep;
         Runnable notificationLaunch;
         long liveZoomGuardUntil;
         MiStepLayout previousLayout;
@@ -474,21 +534,31 @@ public final class MiStepHost {
         final int id;
         final Object token;
         final String pkg;
+        final int userId;
         LiveTask(Object info) {
             id = XposedHelpers.getIntField(info, "taskId");
             token = XposedHelpers.getObjectField(info, "token");
             ComponentName base = (ComponentName) XposedHelpers.getObjectField(info, "baseActivity");
             pkg = base == null ? null : base.getPackageName();
+            userId = XposedHelpers.getIntField(info, "userId");
         }
         LiveTask(Slot slot) {
             this.id = slot.taskId;
             this.token = slot.taskToken;
             this.pkg = slot.pkg;
+            int user = 0;
+            try {
+                Object info = slot.controller == null ? null
+                        : XposedHelpers.getObjectField(slot.controller, "mTaskInfo");
+                if (info != null) user = XposedHelpers.getIntField(info, "userId");
+            } catch (Throwable ignored) {}
+            this.userId = user;
         }
         LiveTask(int id, Object token, String pkg) {
             this.id = id;
             this.token = token;
             this.pkg = pkg;
+            this.userId = 0;
         }
         boolean matches(Object info) {
             return info != null && id == XposedHelpers.getIntField(info, "taskId")
@@ -506,6 +576,7 @@ public final class MiStepHost {
         this.executor = executor;
         this.factory = factory;
         this.transitions = transitions;
+        DefaultLauncher.attach(this.ctx);
         statusBar = new MiStepStatusBar(main, MiStepHost::log);
         installLogicalBoundsHooks(ctx.getClassLoader());
         installRetainedSurfaces(ctx.getClassLoader());
@@ -513,7 +584,12 @@ public final class MiStepHost {
             slots[i] = new Slot(i);
         }
         workspaceSettings = new WorkspaceSettingsClient(this.ctx, main, options -> {
+            boolean disableDrag = workspaceOptions.crossAppDrag && !options.crossAppDrag;
             workspaceOptions = options;
+            if (!options.crossAppDrag && contentDrag != null) contentDrag.close();
+            if (disableDrag && portalSource != null) portalSource.close();
+            if (disableDrag) MiStepClipboard.get(this.ctx).close();
+            publishDragSourceUser();
             if (topBar != null) topBar.applyOptions(options);
             requestCompaction();
             if (!options.keepOnLock && retainedForLock) {
@@ -521,8 +597,48 @@ public final class MiStepHost {
                 suspendSession("lock-retention-disabled");
             }
             log("workspace settings applied hidden=" + options.hiddenButtons + " swap=" + options.swapMode
-                    + " keepOnLock=" + options.keepOnLock + " scrollSideTasks=" + options.scrollSideTasks);
+                    + " keepOnLock=" + options.keepOnLock + " scrollSideTasks=" + options.scrollSideTasks
+                    + " quickAppSide=" + options.quickAppOpenInSide);
         });
+    }
+
+    private boolean usesShellTransitions() {
+        return ShellCompat.usesShellTransitions(transitions);
+    }
+
+    private boolean legacyTaskView(Slot slot) {
+        return slot != null && ShellCompat.isLegacyTaskView(slot.controller) && !usesShellTransitions();
+    }
+
+    private Object shellTransitionsObject() {
+        try {
+            Object nested = XposedHelpers.getObjectField(transitions, "mTransitions");
+            return nested == null ? transitions : nested;
+        } catch (Throwable unavailable) {
+            return transitions;
+        }
+    }
+
+    private Object shellOrganizer(Slot preferred) {
+        if (preferred != null && preferred.controller != null) {
+            try {
+                Object organizer = XposedHelpers.getObjectField(preferred.controller, "mTaskOrganizer");
+                if (organizer != null) return organizer;
+            } catch (Throwable ignored) { }
+        }
+        for (Slot slot : slots) {
+            if (slot != null && slot.controller != null) {
+                try {
+                    Object organizer = XposedHelpers.getObjectField(slot.controller, "mTaskOrganizer");
+                    if (organizer != null) return organizer;
+                } catch (Throwable ignored) { }
+            }
+        }
+        return null;
+    }
+
+    private void roleWct(Object wct, String name, Object token, Object value, Slot preferred) {
+        ShellCompat.transaction(shellOrganizer(preferred), wct, name, token, value);
     }
 
     public static void start(Context ctx, Executor executor, Object factory, Object transitions) {
@@ -562,8 +678,11 @@ public final class MiStepHost {
         }
         h.main.post(() -> {
             h.screenOn = on;
+            if (!on && h.contentDrag != null) h.contentDrag.close();
+            if (!on && h.portalSource != null) h.portalSource.close();
             h.publishDesktopSideTasks();
             if (!on) {
+                MiStepCropPanel.dismiss();
                 MiStepUnlockHandoff pending = h.unlockHandoff;
                 h.unlockHandoff = null;
                 if (pending != null) pending.cancel();
@@ -653,35 +772,79 @@ public final class MiStepHost {
         MiStepHost h = sInstance;
         if (h != null) h.main.post(() -> {
             if (h.retainedForLock) return;
-            if ("fs_gesture".equals(reason)) {
-                h.emptyMainGesture.begin(h.sceneEpoch, SystemClock.uptimeMillis(),
-                        h.emptyMainHomeFocused());
+            long now = SystemClock.uptimeMillis();
+            if ("fs_gesture".equals(reason) || "gestureNav".equals(reason)) {
+                h.emptyMainGesture.begin(h.sceneEpoch, now, h.emptyMainHomeFocused());
+                h.gestureHold.begin(h.sceneEpoch, now);
                 return;
             }
             if ("recentapps".equals(reason)) {
                 h.emptyMainGesture.clear();
+                h.gestureHold.recents(now);
                 return;
             }
+            h.gestureHold.sync(h.sceneEpoch);
+            boolean holding = h.gestureHold.holding(h.sceneEpoch, now);
+            boolean touchHeld = h.gestureHold.touchHeld(h.sceneEpoch, now);
             if ("homekey".equals(reason) && h.scene == ACTIVE
-                    && h.emptyMainGesture.duplicateHome(h.sceneEpoch, SystemClock.uptimeMillis())) {
+                    && h.emptyMainGesture.duplicateHome(h.sceneEpoch, now)) {
                 log("native overview follow-up Home retains empty workspace");
                 return;
             }
-            if ("homekey".equals(reason)
-                    && h.emptyMainGesture.consume(h.sceneEpoch, SystemClock.uptimeMillis())
-                    && h.emptyMainHomeFocused()) {
-                boolean requested = MiStepNativeRecents.show();
-                if (requested) h.emptyMainGesture.requested(SystemClock.uptimeMillis());
-                log("empty-main upward gesture retains workspace; native overview=" + requested);
-                return;
+            // 全面屏手势按住期间（或抬手 1.2s 内）补发的 homekey 只是撤回噪声：
+            // 主区有应用时无条件保留工作区；空桌面同样不能因按住超过 2 秒而误退。
+            if ("homekey".equals(reason) && h.scene == ACTIVE && holding) {
+                if (MiStepNavigationPolicy.ignoreHeldHome(true, holding, h.mainTaskPresent())) {
+                    log("fs_gesture follow-up homekey ignored; workspace retained");
+                    return;
+                }
+                if (h.emptyMainGesture.consume(h.sceneEpoch, now, true) && h.emptyMainHomeFocused()) {
+                    boolean requested = MiStepNativeRecents.show();
+                    if (requested) h.emptyMainGesture.requested(now);
+                    log("empty-main upward gesture retains workspace; native overview=" + requested);
+                    return;
+                }
+                // 手指还按着（或刚抬手）时补发的 homekey：保留空桌面工作区，不误退。
+                if (MiStepNavigationPolicy.retainHeldEmptyHome(true, touchHeld)) {
+                    h.emptyMainGesture.clear();
+                    log("fs_gesture follow-up homekey ignored; empty workspace retained");
+                    return;
+                }
             }
             if (NativeLandscapePolicy.shouldRestoreFromHome(
                     h.landscapeSuspended, h.scene == SUSPENDED, reason)) {
                 h.resumeSession();
-            } else {
+            } else if (MiStepNavigationPolicy.shouldSuspend(reason)) {
                 h.suspendSession(reason);
+            } else if ("homekey".equals(reason) && h.scene == ACTIVE) {
+                // HyperOS 2/3/4 主屏手势大退回桌面直接发 homekey：仅让主区回桌面，保留工作区常驻。
+                h.emptyMainGesture.clear();
+                log("homekey leaves workspace active");
             }
         });
+    }
+
+    /** 触摸流：全面屏手势按住态的在线依据。 */
+    public static void onNavigationTouch(MotionEvent event) {
+        MiStepHost h = sInstance;
+        if (h == null || event == null) return;
+        int action = event.getActionMasked();
+        if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_UP
+                && action != MotionEvent.ACTION_CANCEL) return;
+        long now = SystemClock.uptimeMillis();
+        h.main.post(() -> {
+            if (action == MotionEvent.ACTION_DOWN) h.gestureHold.down(h.sceneEpoch, now);
+            else h.gestureHold.up(now);
+        });
+    }
+
+    /** 主区是否还有真实应用（不含桌面）。 */
+    private boolean mainTaskPresent() {
+        try {
+            return findMainTask() != null;
+        } catch (Throwable unavailable) {
+            return false;
+        }
     }
 
     private boolean emptyMainHomeFocused() {
@@ -1629,6 +1792,11 @@ public final class MiStepHost {
                 && h.root != null && h.root.getVisibility() == View.VISIBLE;
     }
 
+static boolean workspaceShadeBlurActive() {
+        MiStepHost h = sInstance;
+        return h != null && !h.keyguardLocked && !h.retainedForLock && hostSceneActive();
+    }
+
     static boolean shouldClampAnimationBounds(Object info, Object change) {
         MiStepHost h = sInstance;
         if (h == null || info == null || change == null) return false;
@@ -1671,16 +1839,25 @@ public final class MiStepHost {
         main.post(() -> {
             if (scene == SUSPENDED) resumeSession();
             else if (scene == ACTIVE) suspendSession("exit");
+            else if (scene == SUSPENDING) resumeAfterTabletResize = false;
         });
     }
 
     /** Transfer live tasks first. Removing a SurfaceView while still bound hides its task. */
     private void suspendSession(String reason) {
+        gestureHold.clear();
+        MiStepCropPanel.dismiss();
+        if (contentDrag != null) contentDrag.close();
+        if (portalSource != null) portalSource.close();
         if (topBar != null) topBar.closeQuickAppPicker();
         if (!"native-landscape".equals(reason)) landscapeSuspended = false;
+        if (!"display-layout-change".equals(reason)) resumeAfterTabletResize = false;
         statusBar.restore(); // Includes a deferred exit while native ownership is changing.
         MiStepClipboard.get(ctx).close();
         if (root == null) return;
+        cancelAllSideLaunchPops();
+        releaseSideScrollCancelled();
+        cancelMainSideSwitch();
         if (scene == RESUMING) {
             pendingSuspendReason = reason;
             suspendRequested = true;
@@ -1696,7 +1873,7 @@ public final class MiStepHost {
             if (cellMotion != null) cellMotion.finish();
             if (sideDismiss != null && sideDismiss.isTracking()) sideDismiss.settle(false);
             log("suspend queued after task transfer: " + reason);
-            if (promotion != null && promotion.nativeSwap)
+            if (promotion != null && (promotion.nativeSwap || promotion.externalLaunch))
                 failPromotion(promotion, "suspend requested: " + reason);
             return;
         }
@@ -1711,6 +1888,8 @@ public final class MiStepHost {
         if (sideArmed || sideCaptured || isSideMotionRunning()) finishSideScroll();
         final boolean keepBoundTasks = ("exit".equals(reason) || "homekey".equals(reason))
                 && canRetainBoundTasks();
+        final boolean tabletResize = "display-layout-change".equals(reason) && DeviceProfile.isTablet(ctx);
+        resumeAfterTabletResize = tabletResize;
         retainedExitSourceEpoch = keepBoundTasks ? sceneEpoch : -1;
         retainedOnExit = keepBoundTasks;
         sceneEpoch++;
@@ -1737,7 +1916,7 @@ public final class MiStepHost {
         Runnable returnTasks = () -> {
             if (scene != SUSPENDING || sceneEpoch != exitEpoch) return;
             if (keepBoundTasks) finishRetainedSuspend(exitEpoch);
-            else returnUnboundOwnedCandidates(exitEpoch, () -> parkNext(1));
+            else returnUnboundOwnedCandidates(exitEpoch, () -> parkNext(1, tabletResize));
         };
         if (screenOn) playWorkspaceFade(false, exitAnimation, returnTasks);
         else {
@@ -1778,7 +1957,7 @@ public final class MiStepHost {
         publishDesktopSideTasks();
         log("host hidden; live TaskView bindings retained: " + describeTasks());
         releaseVisibleNativeRetainedTask();
-        if (DeviceProfile.isTablet(ctx)) scheduleDisplayGeometryRefresh();
+        scheduleDisplayGeometryRefresh();
     }
 
     /** A native launch may change the task before the exit fade completes. */
@@ -1879,7 +2058,7 @@ public final class MiStepHost {
         }
     }
 
-    private void parkNext(int index) {
+    private void parkNext(int index, boolean keepTopBinding) {
         if (index >= slots.length) {
             releaseWorkspaceBackdrop();
             root.setVisibility(View.GONE);
@@ -1887,24 +2066,25 @@ public final class MiStepHost {
             scene = SUSPENDED;
             publishDesktopSideTasks();
             log("host suspended; all side tasks returned alive: " + describeTasks());
-            if(DeviceProfile.isTablet(ctx))scheduleDisplayGeometryRefresh();
+            scheduleDisplayGeometryRefresh();
             return;
         }
         Slot slot = slots[index];
         if (!slot.occupied || slot.parked || slot.taskToken == null) {
-            parkNext(index + 1);
+            parkNext(index + 1, keepTopBinding);
             return;
         }
         returnToSystem(slot, false, () -> {
-            if(index==SLOT_TOP) {
+            if (index == SLOT_TOP && !keepTopBinding) {
                 topTaskState.sceneChanged();clearSlot(slot);topFace=false;
                 if(topRoll!=null)topRoll.reset(false);
                 if(topBar!=null && !layout.tabletLandscape) {topBar.setVisibility(View.VISIBLE);topBar.bringToFront();}
                 if(topTaskPane!=null)topTaskPane.setVisibility(View.INVISIBLE);
             }
-            parkNext(index + 1);
+            parkNext(index + 1, keepTopBinding);
         }, error -> {
             // Some peers may already be parked. Restore them before exposing ACTIVE again.
+            resumeAfterTabletResize = false;
             scene = RESUMING;
             setWorkspaceAlpha(1f);
             writeZoom(true);
@@ -1916,6 +2096,7 @@ public final class MiStepHost {
 
     private void resumeSession() {
         if (scene != SUSPENDED || !screenOn || root == null || !MiStepEntryGuard.canOpen(ctx)) return;
+        resumeAfterTabletResize = false;
         landscapeSuspended = false;
         scene = RESUMING;
         final long epoch = ++sceneEpoch;
@@ -2030,7 +2211,7 @@ public final class MiStepHost {
         }
         if (!executeOnShell(() -> {
             try {
-                Object shell = XposedHelpers.getObjectField(transitions, "mTransitions");
+                Object shell = shellTransitionsObject();
                 Runnable check = () -> {
                     if (scene != RESUMING || sceneEpoch != epoch || !retainedOnExit
                             || !screenOn || suspendRequested || retainedForLock) return;
@@ -2051,17 +2232,26 @@ public final class MiStepHost {
                                 hiddenRows.clear();
                                 break;
                             }
-                            if (!presentsSlot(slot) || !cellPresentationVisible(slot)
-                                    || slot.view == null || slot.view.getVisibility() != View.VISIBLE) continue;
-                            Object leash = getSurfaceField(slot.controller, "mTaskLeash");
-                            if (leash == null || getSurfaceField(slot.controller, "mSurfaceControl") == null
-                                    || !mayWriteSideSurface(slot)) {
-                                detail = "task surface unavailable slot=" + slot.index;
-                                hiddenRows.clear();
-                                break;
-                            }
-                            if (!XposedHelpers.getBooleanField(core, "isVisible")) {
-                                detail = "task hidden slot=" + slot.index;
+                            boolean onScreen = presentsSlot(slot);
+                            boolean offscreenAlive = !onScreen && keepsOffscreenSideAlive(slot)
+                                    && slot.view != null && slot.view.getVisibility() == View.VISIBLE;
+                            if (onScreen && (!cellPresentationVisible(slot)
+                                    || slot.view == null || slot.view.getVisibility() != View.VISIBLE)) continue;
+                            if (!onScreen && !offscreenAlive) continue;
+                            if (onScreen) {
+                                Object leash = getSurfaceField(slot.controller, "mTaskLeash");
+                                if (leash == null || getSurfaceField(slot.controller, "mSurfaceControl") == null
+                                        || !mayWriteSideSurface(slot)) {
+                                    detail = "task surface unavailable slot=" + slot.index;
+                                    hiddenRows.clear();
+                                    break;
+                                }
+                                if (!XposedHelpers.getBooleanField(core, "isVisible")) {
+                                    if (detail == null) detail = "task hidden slot=" + slot.index;
+                                    hiddenRows.add(slot.taskToken);
+                                }
+                            } else if (!XposedHelpers.getBooleanField(core, "isVisible")) {
+                                // 离屏保活格慢半拍不阻断工作区揭示；仅加入唤醒事务，不置 detail。
                                 hiddenRows.add(slot.taskToken);
                             }
                         }
@@ -2074,7 +2264,12 @@ public final class MiStepHost {
                                     .getDeclaredConstructor().newInstance();
                             for (Object token : hiddenRows) {
                                 XposedHelpers.callMethod(wct, "setHidden", token, false);
-                                XposedHelpers.callMethod(wct, "setAlwaysOnTop", token, true);
+                                roleWct(wct, "setForceTranslucent", token, true, null);
+                                roleWct(wct, "setAlwaysOnTop", token, true, null);
+                                boolean focusable = false;
+                                for (Slot s : slots) if (s.taskToken != null && s.taskToken.equals(token))
+                                    focusable = s.sideRow < 0 || s.sideShown;
+                                XposedHelpers.callMethod(wct, "setFocusable", token, focusable);
                                 XposedHelpers.callMethod(wct, "reorder", token, true);
                             }
                             restore = applyWct("resume-retained-side-rows", wct);
@@ -2087,7 +2282,7 @@ public final class MiStepHost {
                                 epoch, attempt, visibilityRestored, error.toString(), reveal));
                     }
                 };
-                if (attempt == 0) check.run();
+                if (attempt == 0 || ShellCompat.isLegacyTaskViewMode(ctx.getClassLoader())) check.run();
                 else ShellCompat.call(shell, "runOnIdle", check);
             } catch (Throwable error) {
                 main.post(() -> finishRetainedResumeCheck(
@@ -2131,6 +2326,8 @@ public final class MiStepHost {
         reassertSideTaskViews(retained ? "resume retained bindings" : "resume complete");
         log((retained ? "host resumed with retained task bindings: "
                 : "host resumed from retained task identities: ") + describeTasks());
+        // 副格任务可能在真实窗口完成重挂前暂时成为 WM 焦点；恢复后重新聚焦现存主任务。
+        preferMainAfterTopChange();
         finishPendingSuspend();
     }
 
@@ -2147,14 +2344,62 @@ public final class MiStepHost {
             return;
         }
         Slot slot = slots[index];
-        if (!slot.occupied || !slot.parked) { resumeNext(index + 1, epoch); return; }
+        if (!slot.occupied || !slot.parked || fixedCellOutsideLayout(slot)) {
+            resumeNext(index + 1, epoch);
+            return;
+        }
         LiveTask saved = new LiveTask(slot);
-        adoptExisting(slot, saved, () -> resumeNext(index + 1, epoch), error -> {
+        Runnable next = () -> resumeNext(index + 1, epoch);
+        Consumer<String> unavailable = error -> {
             // External task removal is a real empty cell; a failed admission never launches it.
             updateHint(slot);
             log("resume task unavailable; keep existing system task, no relaunch: " + error);
-            resumeNext(index + 1, epoch);
+            next.run();
+        };
+        if (index != SLOT_TOP) {
+            adoptExisting(slot, saved, next, unavailable);
+            return;
+        }
+        TopTaskState.Key owner = topTaskState.owner();
+        if (owner == null || owner.taskId != saved.id || !owner.token.equals(saved.token)) {
+            clearSlot(slot);
+            next.run();
+            return;
+        }
+        MiStepLayout destination = layout;
+        long binding = slot.taskEpoch;
+        prepareTopViewport(owner, () -> {
+            if (scene != RESUMING || epoch != sceneEpoch) return;
+            if (destination != layout || suspendRequested || !screenOn || retainedForLock) {
+                resumeNext(index, epoch);
+                return;
+            }
+            if (!slot.occupied || !slot.parked || slot.taskEpoch != binding
+                    || !owner.equals(topTaskState.owner())) {
+                next.run();
+                return;
+            }
+            adoptExisting(slot, saved, () -> {
+                revealRestoredTop();
+                next.run();
+            }, unavailable);
+        }, error -> {
+            if (scene == RESUMING && epoch == sceneEpoch) unavailable.accept(error);
         });
+    }
+
+    private void revealRestoredTop() {
+        topFace = true;
+        if (!layout.tabletLandscape) {
+            topRoll.reset(true);
+            topBar.setVisibility(View.INVISIBLE);
+            topTaskPane.setVisibility(View.VISIBLE);
+        }
+        updateTopTaskGeometry();
+        Slot upper = slots[SLOT_TOP];
+        updateHint(upper);
+        updateTouchRegion(upper);
+        reapplyScale(upper);
     }
 
     private void finishPendingSuspend() {
@@ -2171,14 +2416,124 @@ public final class MiStepHost {
     private static final ThreadLocal<Object> closeStartTransaction = new ThreadLocal<>();
     private static final ThreadLocal<java.util.List<?>> externalChanges = new ThreadLocal<>();
     private static final ThreadLocal<Object> closeFinishTransaction = new ThreadLocal<>();
+    private static final ThreadLocal<Object> legacyAppearingView = new ThreadLocal<>();
     private static void installLogicalBoundsHooks(ClassLoader cl) {
         if (boundsHooksReady) return;
         java.util.List<XC_MethodHook.Unhook> installed = new java.util.ArrayList<>();
         try {
-            Class<?> view = XposedHelpers.findClass("com.android.wm.shell.taskview.TaskView", cl);
+            Class<?> view = ShellCompat.taskViewClass(cl);
+            Class<?> listener = ShellCompat.taskViewListenerClass(cl);
+            final boolean legacy = ShellCompat.isLegacyTaskViewMode(cl)
+                    || ShellCompat.isLegacyTaskView(view);
+            if (legacy) {
+                installed.addAll(XposedBridge.hookAllMethods(view, "onComputeInternalInsets",
+                        new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        MiStepHost h = sInstance;
+                        if (h != null && h.ownsViewOrController(p.thisObject)) p.setResult(null);
+                    }
+                }));
+                installed.addAll(XposedBridge.hookAllMethods(view, "onLocationChanged",
+                        new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        MiStepHost h = sInstance;
+                        if (h == null || !h.ownsViewOrController(p.thisObject)) return;
+                        if (p.args.length == 0 && (MiStepLegacyTaskTransfer.transferring(p.thisObject)
+                                || h.holdsLiveFlipZoom())) {
+                            p.setResult(null); // 同步交接或翻边布局切换期间由角色 WCT 统一维护逻辑边界。
+                            return;
+                        }
+                        if (p.args.length != 1 || p.args[0] == null) return;
+                        Slot slot = h.slotForObject(p.thisObject);
+                        if (slot != null && MiStepLegacyTaskTransfer.writeLogicalBounds(
+                                p.thisObject, p.args[0], h.logicalBounds(slot))) p.setResult(null);
+                    }
+                }));
+                installed.addAll(XposedBridge.hookAllMethods(view, "onTaskInfoChanged",
+                        new XC_MethodHook() {
+                    @Override protected void afterHookedMethod(MethodHookParam p) {
+                        MiStepHost h = sInstance;
+                        if (p.hasThrowable() || h == null || p.args.length != 1) return;
+                        Slot slot = h.slotForObject(p.thisObject);
+                        if (slot != null) h.postForSlot(slot, owner ->
+                                h.onTaskInfo(owner.index, p.args[0]));
+                    }
+                }));
+                installed.addAll(XposedBridge.hookAllMethods(view, "surfaceCreated",
+                        new XC_MethodHook() {
+                    @Override protected void afterHookedMethod(MethodHookParam p) {
+                        MiStepHost h = sInstance;
+                        if (h == null || p.hasThrowable() || p.args.length != 1) return;
+                        Slot slot = h.slotForObject(p.thisObject);
+                        if (slot != null) h.legacySurfaceCreated(slot, p.thisObject);
+                    }
+                }));
+                installed.addAll(XposedBridge.hookAllMethods(view, "onTaskAppeared",
+                        new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        MiStepHost h = sInstance;
+                        if (h != null && p.args.length == 2 && h.ownsViewOrController(p.thisObject))
+                            legacyAppearingView.set(p.thisObject);
+                    }
+                    @Override protected void afterHookedMethod(MethodHookParam p) {
+                        if (legacyAppearingView.get() == p.thisObject) legacyAppearingView.remove();
+                    }
+                }));
+                installed.addAll(XposedBridge.hookAllMethods(view, "prepareActivityOptions",
+                        new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        LegacyLaunchCookieOverride override = legacyLaunchCookieOverride.get();
+                        if (override == null || override.view != p.thisObject || p.args.length != 2) return;
+                        try {
+                            XposedHelpers.callMethod(p.args[0], "setLaunchBounds", p.args[1]);
+                            XposedHelpers.callMethod(p.args[0], "setLaunchCookie", override.cookie);
+                            XposedHelpers.callMethod(p.args[0], "setLaunchWindowingMode", 6);
+                            XposedHelpers.callMethod(p.args[0], "setRemoveWithTaskOrganizer", true);
+                            p.setResult(null);
+                        } catch (Throwable error) {
+                            p.setThrowable(error);
+                        }
+                    }
+                }));
+                installed.addAll(XposedBridge.hookAllMethods(view, "startActivity",
+                        new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        MiStepHost h = sInstance;
+                        if (h == null || p.args.length != 4) return;
+                        Slot slot = h.slotForObject(p.thisObject);
+                        if (slot == null || slot.index <= SLOT_MAIN || !slot.launching
+                                || !h.legacyTaskView(slot)) return;
+                        p.setResult(null);
+                        try { h.beginLegacySideLaunch(p.thisObject, p.method, p.args.clone(), slot); }
+                        catch (Throwable error) {
+                            h.failLegacySideLaunch(slot, slot.taskEpoch, null, "prepare failed: " + error);
+                        }
+                    }
+                }));
+                Class<?> queue = XposedHelpers.findClass("com.android.wm.shell.common.SyncTransactionQueue", cl);
+                installed.addAll(XposedBridge.hookAllMethods(queue, "runInSync", new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        if (p.args.length == 1 && MiStepLegacyTaskTransfer.runNativeSync(p.thisObject, p.args[0]))
+                            p.setResult(null);
+                    }
+                }));
+                Class<?> organizer = XposedHelpers.findClass("com.android.wm.shell.ShellTaskOrganizer", cl);
+                for (String method : new String[]{"onTaskInfoChanged", "onTaskVanished"}) {
+                    final boolean vanished = "onTaskVanished".equals(method);
+                    installed.addAll(XposedBridge.hookAllMethods(organizer, method, new XC_MethodHook() {
+                        @Override protected void afterHookedMethod(MethodHookParam p) {
+                            if (!p.hasThrowable() && p.args.length == 1)
+                                MiStepLegacyTaskTransfer.settleFullscreenPin(p.thisObject, p.args[0], vanished);
+                        }
+                    }));
+                }
+                legacyTaskInfoCallbacks = true;
+                boundsHooksReady = true;
+                log("MIUI 14 Legacy TaskView hooks installed: insets/bounds/info/surface/appeared");
+                return;
+            }
             Class<?> trans = XposedHelpers.findClass("com.android.wm.shell.taskview.TaskViewTransitions", cl);
             Class<?> control = XposedHelpers.findClass("com.android.wm.shell.taskview.TaskViewTaskController", cl);
-            Class<?> listener = XposedHelpers.findClass("com.android.wm.shell.taskview.TaskView$Listener", cl);
             installed.addAll(MiStepKeyguardTransition.install(trans, owner -> {
                 MiStepHost h = sInstance;
                 return h != null && h.transitions == owner && h.retainedForLock && h.keyguardLocked
@@ -2210,6 +2565,33 @@ public final class MiStepHost {
                         p.setObjectExtra("mistep.external", true);
                     }
                     int callbackIndex = p.args.length - 1;
+                    // beta54（任务3）：adoption TaskViewTransitions.startAnimation —— 在 Shell 交给动画器的
+                    // start/finish transaction 上、opening change 的 leash 上同拍压住 0.65× α0 与 parent α0。
+                    for (Slot popSlot : h.slots) {
+                        if (popSlot == null || !popSlot.launchPopPending) continue;
+                        try {
+                            java.util.List<?> popChanges = (java.util.List<?>) XposedHelpers.callMethod(
+                                    p.args[1], "getChanges");
+                            Object popParent = getSurfaceField(popSlot.controller, "mSurfaceControl");
+                            for (Object popChange : popChanges) {
+                                int popMode = (Integer) XposedHelpers.callMethod(popChange, "getMode");
+                                if (popMode != 1) continue; // opening only
+                                Object popLeash = XposedHelpers.callMethod(popChange, "getLeash");
+                                if (popLeash == null) continue;
+                                for (int popTxIndex = callbackIndex - 2; popTxIndex <= callbackIndex - 1; popTxIndex++) {
+                                    if (popTxIndex < 0 || popTxIndex >= p.args.length) continue;
+                                    Object popTx = p.args[popTxIndex];
+                                    if (popTx == null) continue;
+                                    h.writeSideLaunchPopTransform(popTx, popSlot, popLeash,
+                                            SideLaunchZoomGeometry.START_SCALE, 0f);
+                                    if (popParent != null)
+                                        XposedHelpers.callMethod(popTx, "setAlpha", popParent, 0f);
+                                }
+                            }
+                        } catch (Throwable popError) {
+                            log("side launch zoom pop pre-animation mask failed: " + popError);
+                        }
+                    }
                     java.util.List<MiStepSideClose> closes = h.closingTasks(p.args[1]);
                     if (closes.isEmpty()) return;
                     p.setObjectExtra("mistep.closes", closes);
@@ -2225,7 +2607,7 @@ public final class MiStepHost {
                         java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(closes.size());
                         Runnable finish = () -> {
                             if (remaining.decrementAndGet() == 0)
-                                XposedHelpers.callMethod(original, "onTransitionFinished", args[0]);
+                                XposedHelpers.callMethod(original, "onTransitionFinished", args);
                         };
                         for (MiStepSideClose close : closes) close.animate(finish);
                         return null;
@@ -2318,20 +2700,34 @@ public final class MiStepHost {
                             }
                         }));
             } else throw new IllegalStateException("no native TaskView bounds owner");
-            if (directBounds && ShellCompat.hasMethod(trans, "lambda$setTaskBounds$6", 2)) {
-                installed.add(XposedHelpers.findAndHookMethod(trans, "lambda$setTaskBounds$6", control, Rect.class, rectGuard));
-            } else if (directBounds) {
-                Class<?> consumer = XposedHelpers.findClass("com.android.wm.shell.taskview.TaskViewTransitions$$ExternalSyntheticLambda0", cl);
-                installed.add(XposedHelpers.findAndHookMethod(consumer, "run", new XC_MethodHook() {
-                    @Override protected void beforeHookedMethod(MethodHookParam p) {
-                        MiStepHost h = sInstance;
-                        if (h == null || XposedHelpers.getIntField(p.thisObject, "$r8$classId") != 0
-                                || XposedHelpers.getObjectField(p.thisObject, "f$0") != h.transitions) return;
-                        Object controller = XposedHelpers.getObjectField(p.thisObject, "f$1");
-                        if (h.ownsViewOrController(controller))
-                            XposedHelpers.setObjectField(p.thisObject, "f$2", h.logicalBounds(h.slotForObject(controller)));
-                    }
-                }));
+            if (directBounds) {
+                // R8 可能把 setTaskBounds 拆成 lambda$setTaskBounds$N：编号随版本变化，按结构扫描。
+                java.util.List<java.lang.reflect.Method> split =
+                        TaskViewBoundsHook.splitBoundsMethods(trans, control, Rect.class);
+                for (java.lang.reflect.Method method : split) installed.add(XposedBridge.hookMethod(method, rectGuard));
+                // 也可能整体搬进 ExternalSyntheticLambda 合成类：按字段类型识别，不写死编号与字段名。
+                java.util.List<Class<?>> synthetics = TaskViewBoundsHook.syntheticTypes(
+                        trans, trans.getClassLoader(), control, Rect.class);
+                for (Class<?> synthetic : synthetics) {
+                    XC_MethodHook consumerGuard = new XC_MethodHook() {
+                        @Override protected void beforeHookedMethod(MethodHookParam p) {
+                            MiStepHost h = sInstance;
+                            if (h == null) return;
+                            try {
+                                TaskViewBoundsHook.rewrite(p.thisObject, trans, control, Rect.class,
+                                        h.transitions, owner -> h.ownsViewOrController(owner)
+                                                ? h.logicalBounds(h.slotForObject(owner)) : null);
+                            } catch (Throwable ignored) {
+                                // 结构不符时保持原矩形，绝不影响系统转场。
+                            }
+                        }
+                    };
+                    for (java.lang.reflect.Method entry : TaskViewBoundsHook.entryPoints(synthetic))
+                        installed.add(XposedBridge.hookMethod(entry, consumerGuard));
+                }
+                if (split.isEmpty() && synthetics.isEmpty())
+                    log("logical bounds: no split setTaskBounds body; native queue order unchanged");
+                else log("logical bounds: split=" + split.size() + " synthetic=" + synthetics.size());
             }
             java.util.Set<XC_MethodHook.Unhook> external = XposedBridge.hookAllMethods(trans,
                     "isValidTaskView", new XC_MethodHook() {
@@ -2384,8 +2780,8 @@ public final class MiStepHost {
                         Object info = p.args[4];
                         Object token = XposedHelpers.getObjectField(info, "token");
                         Object wct = p.args[6];
-                        XposedHelpers.callMethod(wct, "setForceTranslucent", token, true);
-                        XposedHelpers.callMethod(wct, "setAlwaysOnTop", token, true);
+                        h.roleWct(wct, "setForceTranslucent", token, true, h.slotForObject(p.args[0]));
+                        h.roleWct(wct, "setAlwaysOnTop", token, true, h.slotForObject(p.args[0]));
                         XposedHelpers.callMethod(wct, "setFocusable", token, true);
                         Slot slot = h.slotForObject(p.args[0]);
                         XposedHelpers.callMethod(wct, "setBounds", token, h.logicalBounds(slot));
@@ -2403,12 +2799,162 @@ public final class MiStepHost {
         }
     }
 
+    private void beginLegacySideLaunch(Object view, java.lang.reflect.Member original, Object[] args,
+            Slot slot) {
+        if (Build.VERSION.SDK_INT != 33 || args.length != 4 || !(args[2] instanceof ActivityOptions)
+                || !(args[3] instanceof Rect)) throw new IllegalStateException("legacy launch signature changed");
+        final long binding = slot.taskEpoch;
+        final long epoch = sceneEpoch;
+        final ActivityOptions options = (ActivityOptions) args[2];
+        final Rect bounds = new Rect((Rect) args[3]);
+        final android.os.IBinder cookie = new android.os.Binder();
+        final android.os.IBinder request = new android.os.Binder();
+        XposedHelpers.callMethod(options, "setLaunchBounds", bounds);
+        XposedHelpers.callMethod(options, "setLaunchCookie", cookie);
+        XposedHelpers.callMethod(options, "setLaunchWindowingMode", 6);
+        XposedHelpers.callMethod(options, "setRemoveWithTaskOrganizer", true);
+        Object shellExecutor = XposedHelpers.getObjectField(view, "mShellExecutor");
+        if (!(shellExecutor instanceof Executor)) throw new IllegalStateException("TaskView Shell executor unavailable");
+        ((Executor) shellExecutor).execute(() -> {
+            try {
+                Object organizer = XposedHelpers.getObjectField(view, "mTaskOrganizer");
+                ShellCompat.call(organizer, "setPendingLaunchCookieListener", cookie, view);
+                main.post(() -> requestLegacySideLaunchLease(
+                        view, original, args, slot, binding, epoch, cookie, request, bounds));
+            } catch (Throwable error) {
+                main.post(() -> failLegacySideLaunch(slot, binding, cookie,
+                        "Shell launch-cookie registration failed: " + error));
+            }
+        });
+    }
+
+    private void requestLegacySideLaunchLease(Object view, java.lang.reflect.Member original, Object[] args,
+            Slot slot, long binding, long epoch, android.os.IBinder cookie, android.os.IBinder request,
+            Rect bounds) {
+        if (!legacySideLaunchCurrent(slot, binding, epoch)) {
+            failLegacySideLaunch(slot, binding, cookie, "workspace changed before side launch");
+            return;
+        }
+        android.os.Bundle row = new android.os.Bundle();
+        row.putBinder("owner", desktopSceneOwner);
+        row.putBinder("request", request);
+        row.putBinder("cookie", cookie);
+        row.putInt("userId", currentUserId());
+        row.putInt("displayId", 0);
+        AtomicBoolean completed = new AtomicBoolean();
+        Runnable timeout = () -> {
+            if (completed.compareAndSet(false, true))
+                failLegacySideLaunch(slot, binding, cookie, "system_server launch lease timed out");
+        };
+        main.postDelayed(timeout, 1500L);
+        try {
+            ctx.sendOrderedBroadcast(new Intent(MiStepDesktopLaunchBridge.ACTION).setPackage("android")
+                    .putExtra("legacySideLaunch", row), android.Manifest.permission.WRITE_SECURE_SETTINGS,
+                    new BroadcastReceiver() {
+                        @Override public void onReceive(Context context, Intent intent) {
+                            if (!completed.compareAndSet(false, true)) return;
+                            main.removeCallbacks(timeout);
+                            if (getResultCode() != -1) {
+                                failLegacySideLaunch(slot, binding, cookie, "system_server refused launch lease");
+                                return;
+                            }
+                            if (!legacySideLaunchCurrent(slot, binding, epoch)) {
+                                failLegacySideLaunch(slot, binding, cookie, "workspace changed after launch lease");
+                                return;
+                            }
+                            LegacyLaunchCookieOverride previous = legacyLaunchCookieOverride.get();
+                            legacyLaunchCookieOverride.set(new LegacyLaunchCookieOverride(view, cookie, bounds));
+                            try {
+                                XposedBridge.invokeOriginalMethod(original, view, args);
+                            } catch (Throwable error) {
+                                failLegacySideLaunch(slot, binding, cookie, "TaskView start failed: " + error);
+                            } finally {
+                                if (previous == null) legacyLaunchCookieOverride.remove();
+                                else legacyLaunchCookieOverride.set(previous);
+                            }
+                        }
+                    }, main, 0, null, null);
+        } catch (Throwable error) {
+            main.removeCallbacks(timeout);
+            if (completed.compareAndSet(false, true))
+                failLegacySideLaunch(slot, binding, cookie, "launch lease request failed: " + error);
+        }
+    }
+
+    private boolean legacySideLaunchCurrent(Slot slot, long binding, long epoch) {
+        return Build.VERSION.SDK_INT == 33 && scene == ACTIVE && sceneEpoch == epoch
+                && isActive(slot) && slot.index > SLOT_MAIN && slot.taskEpoch == binding
+                && slot.launching && !slot.occupied && !slot.promoting;
+    }
+
+    private void failLegacySideLaunch(Slot slot, long binding, android.os.IBinder cookie, String reason) {
+        if (cookie != null) {
+            try {
+                Object shellExecutor = XposedHelpers.getObjectField(slot.controller, "mShellExecutor");
+                ((Executor) shellExecutor).execute(() -> {
+                    try {
+                        Object organizer = XposedHelpers.getObjectField(slot.controller, "mTaskOrganizer");
+                        Object pending = XposedHelpers.getObjectField(organizer, "mLaunchCookieToListener");
+                        XposedHelpers.callMethod(pending, "remove", cookie);
+                    } catch (Throwable ignored) { }
+                });
+            } catch (Throwable ignored) { }
+        }
+        if (slot.taskEpoch == binding && slot.launching && !slot.occupied) {
+            slot.launching = false;
+            slot.modeAdmissionPending = false;
+            if (launchCurrentSlot == slot) launchCurrentSlot = null;
+            updateHint(slot);
+        }
+        log("legacy side launch rejected slot=" + slot.index + ": " + reason);
+    }
+
     private Rect logicalBounds() { return new Rect(0, 0, screenW, screenH); }
     private Rect logicalBounds(Slot slot) {
         if(slot==null || slot.index!=SLOT_TOP)return logicalBounds();
         TopTaskGeometry upper=topGeometry();
         return new Rect(0,0,upper.logicalWidth,upper.logicalHeight);
     }
+
+    /** Decorate the native first reparent before it can display a 1:1 task in a cell. */
+    private void appendLegacyTaskAppearance(Object tx, Object view) {
+        Slot slot = slotForObject(view);
+        if (slot == null || XposedHelpers.getObjectField(view, "mTransaction") != tx) return;
+        Object parent = MiStepLegacyTaskTransfer.surface(view);
+        Object leash = getSurfaceField(view, "mTaskLeash");
+        if (leash == null || parent == null) return;
+        try {
+            MiStepLegacyTaskTransfer.place(tx, leash, parent, logicalBounds(slot), scaleFor(slot));
+            if (retainedResumeStaging()) XposedHelpers.callMethod(tx, "setAlpha", parent, 0f);
+        } catch (Throwable error) {
+            log("legacy TaskView appeared surface repair skipped: " + error);
+        }
+    }
+
+    private void legacySurfaceCreated(Slot slot, Object view) {
+        Object parent = MiStepLegacyTaskTransfer.surface(view);
+        if (!MiStepLegacyTaskTransfer.valid(parent)) return;
+        if (retainedResumeStaging() && slot.occupied) hideReturningTaskSurface(parent);
+        if (slot.sideRow >= 0) attachSideViewport(slot, parent);
+        if (!slot.occupied || slot.parked || slot.taskToken == null) return;
+        final long sceneAtCreate = sceneEpoch, binding = slot.taskEpoch;
+        final int id = slot.taskId;
+        final Object token = slot.taskToken;
+        executeOnShell(() -> {
+            try {
+                ShellCompat.runLegacyInSync(view, tx -> {
+                    if (sceneEpoch != sceneAtCreate || slot.taskEpoch != binding || slot.promoting
+                            || !controllerOwns(slot, id, token) || !mayWriteSideSurface(slot)
+                            || MiStepLegacyTaskTransfer.surface(view) != parent) return;
+                    Object leash = getSurfaceField(view, "mTaskLeash");
+                    if (!MiStepLegacyTaskTransfer.valid(leash) || !MiStepLegacyTaskTransfer.valid(parent)) return;
+                    MiStepLegacyTaskTransfer.place(tx, leash, parent, logicalBounds(slot), scaleFor(slot));
+                    if (retainedResumeStaging()) XposedHelpers.callMethod(tx, "setAlpha", parent, 0f);
+                });
+            } catch (Throwable unavailable) { log("legacy retained Surface rebind: " + unavailable); }
+        });
+    }
+
     private Slot slotForObject(Object object) {
         for(Slot slot:slots) if(slot.view==object || slot.controller==object)return slot;
         return null;
@@ -2425,7 +2971,7 @@ public final class MiStepHost {
         TopTaskGeometry geometry = topGeometry();
         XposedHelpers.callMethod(wct, "setAppBounds", token, logicalBounds(slot));
         // Inherit native density so retained app Views never mix cached px at two DPIs.
-        XposedHelpers.callMethod(wct, "setDensityDpi", token, 0);
+        roleWct(wct, "setDensityDpi", token, 0, slot);
         int widthDp = Math.max(1, Math.round(geometry.logicalWidth * 160f / geometry.densityDpi));
         int heightDp = Math.max(1, Math.round(geometry.logicalHeight * 160f / geometry.densityDpi));
         XposedHelpers.callMethod(wct, "setScreenSizeDp", token, widthDp, heightDp);
@@ -2517,7 +3063,10 @@ public final class MiStepHost {
                 if (current != null && (!current.externalLaunch || current.slot != slot
                         || current.sceneEpoch != sceneEpoch || current.bindingEpoch != slot.taskEpoch))
                     return false;
-                Object queue = XposedHelpers.getObjectField(transitions, "mPending");
+                Object queue = null;
+                try { queue = XposedHelpers.getObjectField(transitions, "mPending"); }
+                catch (Throwable ignored) { }
+                if (queue == null) return false;
                 if (!(queue instanceof Iterable<?>)) return false;
                 for (Object pending : (Iterable<?>) queue)
                     if (XposedHelpers.getObjectField(pending, "mTaskView") == slot.controller) return false;
@@ -2555,7 +3104,7 @@ public final class MiStepHost {
                 || !Integer.valueOf(mode).equals(XposedHelpers.callMethod(info, "getWindowingMode"))
                 || !Integer.valueOf(1).equals(XposedHelpers.callMethod(info, "getActivityType"))) return false;
         ComponentName base = (ComponentName) XposedHelpers.getObjectField(info, "baseActivity");
-        return base != null && !"com.miui.home".equals(base.getPackageName());
+        return base != null && !HomePackages.isHome(base.getPackageName());
     }
 
     /** Some associated-profile roots are focused while the ROM reports isVisible=false. */
@@ -2722,7 +3271,8 @@ public final class MiStepHost {
 
     private void adoptExisting(Slot slot, LiveTask task, boolean collectFromMain,
             Runnable success, Consumer<String> failure) {
-        if (!isActive(slot) || !boundsHooksReady || transferBusy || slot.frozen || slot.controller == null) {
+        if (!isActive(slot) || fixedCellOutsideLayout(slot) || !boundsHooksReady
+                || transferBusy || slot.frozen || slot.controller == null) {
             failure.accept("adoption busy/unavailable");
             return;
         }
@@ -2734,6 +3284,18 @@ public final class MiStepHost {
         slot.retiredTaskId = -1;
         prepareCellSurface(slot);
         final long epoch = sceneEpoch;
+        if (legacyTaskView(slot)) {
+            final long binding = slot.taskEpoch;
+            runLegacyTransfer(slot, null, task, collectFromMain, true, null,
+                    () -> isActive(slot) && sceneEpoch == epoch && slot.taskEpoch == binding
+                            && !suspendRequested,
+                    result -> {
+                        if (result.committed) checkAdoption(slot, task, epoch, 0, success, failure);
+                        else adoptionFailed(slot, task, result.submitted && !result.original,
+                                result.detail, failure);
+                    });
+            return;
+        }
         if (!executeOnShell(() -> {
             boolean claimed = false;
             NativeObservation observation = null;
@@ -2774,8 +3336,8 @@ public final class MiStepHost {
                     XposedHelpers.callMethod(wct, "setWindowingMode", task.token, 6);
                     XposedHelpers.callMethod(wct, "setBounds", task.token, logicalBounds(slot));
                     applyTopConfiguration(wct, task.token, slot);
-                    XposedHelpers.callMethod(wct, "setForceTranslucent", task.token, true);
-                    XposedHelpers.callMethod(wct, "setAlwaysOnTop", task.token, true);
+                    roleWct(wct, "setForceTranslucent", task.token, true, slot);
+                    roleWct(wct, "setAlwaysOnTop", task.token, true, slot);
                     XposedHelpers.callMethod(wct, "setFocusable", task.token, true);
                     XposedHelpers.callMethod(wct, "setHidden", task.token, false);
                     if (collectFromMain) XposedHelpers.callMethod(wct, "reorder", homeForCollection(task), true);
@@ -2832,10 +3394,15 @@ public final class MiStepHost {
                     reapplyScale(slot);
                     publishDesktopSideTasks();
                     log("adoption confirmed same task=" + task.id + " slot=" + slot.index);
+                    if (slot.launchPopPending) {
+                        slot.launchPopDeferCompact = true;
+                        startSideLaunchPop(slot, 0);
+                    }
                     if(slot.index==SLOT_TOP)MiStepTopNativeCaption.refresh();
                     success.run();
                     main.postDelayed(() -> {
-                        compactCellsAfterCollection();
+                        if (slot.launchPopAnimator != null) slot.launchPopDeferCompact = true;
+                        else compactCellsAfterCollection();
                         // TaskView insertion can briefly hide sibling surfaces while the
                         // native transition settles. Re-show every already-owned cell
                         // without moving tasks or changing ownership.
@@ -2852,6 +3419,7 @@ public final class MiStepHost {
     private void adoptionFailed(Slot slot, LiveTask task, boolean claimed, String error, Consumer<String> failure) {
         transferBusy = false;
         slot.launching = false;
+        cancelSideLaunchPop(slot, true);
         if (!claimed) {
             slot.promoting = slot.frozen;
             if (slot.occupied && slot.taskId == task.id && task.token.equals(slot.taskToken))
@@ -2886,7 +3454,8 @@ public final class MiStepHost {
 
     private void returnToSystem(Slot slot, boolean front, boolean liveMainReveal,
             boolean nativeAlreadyFullscreen, Runnable success, Consumer<String> failure) {
-        Promotion ticket = new Promotion(slot, new Slot[0]);
+        boolean legacy = legacyTaskView(slot);
+        Promotion ticket = new Promotion(slot, legacy && scene == ACTIVE ? slots : new Slot[0]);
         ticket.background = !front;
         ticket.revealTransition = liveMainReveal ? topTransition : null;
         ticket.liveMainReveal = ticket.revealTransition!=null;
@@ -2901,6 +3470,25 @@ public final class MiStepHost {
         slot.promoting = true;
         transferBusy = true;
         recycleBuffered(slot);
+        if (legacy) {
+            LiveTask task = new LiveTask(slot);
+            runLegacyTransfer(slot, task, null, false, front, ticket,
+                    () -> returnTicketCurrent(ticket), result -> {
+                        if (result.committed) {
+                            // beta47：后台归还的 hide 已与最终 WCT/surface 同拍完成
+                            // （appendLegacyFullscreen 与 transfer.ready），不再等 7ms 后
+                            // handoffPromotedTask 的第二次 hide；前后台统一立即交接。
+                            ticket.handoffAttempted = ticket.handoffComplete = true;
+                            checkReturned(slot, ticket, 0, success, failure);
+                        } else {
+                            transferBusy = false;
+                            slot.frozen |= result.submitted && !result.original;
+                            slot.promoting = slot.frozen;
+                            failure.accept(result.detail);
+                        }
+                    });
+            return;
+        }
         if (!executeOnShell(() -> {
             NativeObservation observation = null;
             try {
@@ -2957,7 +3545,7 @@ public final class MiStepHost {
         };
         if (!executeOnShell(() -> {
             try {
-                Object shell = XposedHelpers.getObjectField(transitions, "mTransitions");
+                Object shell = shellTransitionsObject();
                 ShellCompat.call(shell, "runOnIdle", (Runnable) () -> {
                     try {
                         if (!returnTicketCurrent(ticket))
@@ -2996,8 +3584,7 @@ public final class MiStepHost {
                 fullscreenExitTransaction(ticket), sync -> {
                     Runnable confirm = () -> checkReturned(ticket.slot, ticket, 0, success, failure);
                     try {
-                        XposedHelpers.callMethod(sync, "addTransactionCommittedListener",
-                                (Executor) main::post, confirm);
+                        MiStepTransactionCommit.add(sync, (Executor) main::post, confirm);
                     } catch (Throwable unavailable) {
                         log("retained desktop draw commit signal unavailable task=" + ticket.taskId);
                         main.post(confirm);
@@ -3023,7 +3610,8 @@ public final class MiStepHost {
             Object appeared = ((android.util.SparseArray<?>) XposedHelpers.getObjectField(organizer, "mTasks")).get(task.id);
             if (appeared != null && task.matches(XposedHelpers.callMethod(appeared, "getTaskInfo"))) return false;
             Object current = XposedHelpers.getObjectField(slot.controller, "mTaskToken");
-            Object pending = XposedHelpers.getObjectField(slot.controller, "mPendingInfo");
+            Object pending = legacyTaskView(slot) ? null
+                    : XposedHelpers.getObjectField(slot.controller, "mPendingInfo");
             return !task.token.equals(current) && (pending == null || !task.matches(pending));
         }
     }
@@ -3047,7 +3635,8 @@ public final class MiStepHost {
                 } else if (ordinaryRoot(core, 1)) {
                     handoffPromotedTask(ticket);
                     ready = ticket.handoffComplete
-                            && XposedHelpers.getObjectField(slot.controller, "mTaskToken") == null;
+                            && XposedHelpers.getObjectField(slot.controller, "mTaskToken") == null
+                            && (!legacyTaskView(slot) || ticket.background || mainTaskVisible(core));
                 }
                 detail = "native handback=" + ready + " gone=" + gone;
             } catch (Throwable error) { detail = error.toString(); }
@@ -3076,7 +3665,8 @@ public final class MiStepHost {
                     removeCellBackground(slot);
                     log("returned task id=" + ticket.taskId + " gone=" + removed + " front=" + !ticket.background);
                     success.run();
-                } else if (attempt < 2 && !ticket.handoffAttempted) {
+                } else if (attempt < 2 && (!ticket.handoffAttempted
+                        || (legacyTaskView(slot) && ticket.handoffComplete))) {
                     main.postDelayed(() -> checkReturned(slot, ticket, attempt + 1, success, failure), 500L);
                 } else {
                     transferBusy = false;
@@ -3119,6 +3709,12 @@ public final class MiStepHost {
                     @Override protected void beforeHookedMethod(MethodHookParam p) {
                         MiStepHost h = sInstance;
                         if (h == null) return;
+                        Object legacyView = legacyAppearingView.get();
+                        if (legacyView != null) h.appendLegacyTaskAppearance(p.thisObject, legacyView);
+                        if (MiStepLegacyTaskTransfer.mergeNativeApply(p.thisObject)) {
+                            p.setResult(null);
+                            return;
+                        }
                         h.appendHiddenKeyguardSurfaces(p.thisObject, h.keyguardTransactions.take(p.thisObject));
                         java.util.List<RenderBinding> frames = h.finishTransactions.take(p.thisObject);
                         if (!frames.isEmpty()) h.appendRetainedSurfaces(p.thisObject, frames);
@@ -3127,8 +3723,8 @@ public final class MiStepHost {
                         if (!checks.isEmpty()) {
                             try {
                                 Executor uiExecutor = action -> h.main.post(action);
-                                XposedHelpers.callMethod(p.thisObject, "addTransactionCommittedListener",
-                                        uiExecutor, (Runnable) () -> { for (NativeObservation check : checks) check.run(); });
+                                MiStepTransactionCommit.add(p.thisObject, uiExecutor,
+                                        () -> { for (NativeObservation check : checks) check.run(); });
                             } catch (Throwable unavailable) {
                                 log("commit signal unavailable; retain bounded observation watchdog");
                             }
@@ -3159,6 +3755,10 @@ public final class MiStepHost {
                 return;
             }
         }
+        if (ShellCompat.isLegacyTaskViewMode(cl)) {
+            log("MIUI 14 Legacy TaskView retained surfaces use SyncTransactionQueue callbacks");
+            return;
+        }
         executeOnShell(() -> {
             try {
                 Class<?> iface = XposedHelpers.findClass(
@@ -3185,9 +3785,15 @@ public final class MiStepHost {
                             } catch (Throwable error) { log("surface observer stopped: " + error); }
                             return null;
                         });
-                Object shellTransitions = XposedHelpers.getObjectField(transitions, "mTransitions");
-                XposedHelpers.callMethod(shellTransitions, "registerObserver", surfaceObserver);
-                log("retained surface observer registered; restore only in marked final apply");
+                Object shellTransitions = transitions;
+                try {
+                    Object nested = XposedHelpers.getObjectField(transitions, "mTransitions");
+                    if (nested != null) shellTransitions = nested;
+                } catch (Throwable ignored) { }
+                String registeredVia = ShellCompat.registerTransitionObserver(
+                        shellTransitions, iface, surfaceObserver, Build.VERSION.SDK_INT == 34);
+                log("retained surface observer registered via " + registeredVia
+                        + "; restore only in marked final apply");
             } catch (Throwable error) { log("surface observer unavailable: " + error); }
         });
     }
@@ -3302,8 +3908,13 @@ public final class MiStepHost {
         int count = 0;
         for (RenderBinding frame : frames) {
             Slot slot = frame.slot;
+            if (MiStepLiveSwapGuard.isGuardedSurface(frame.leash)) {
+                log("live swap zoom guard blocked retained surface task=" + frame.id);
+                continue;
+            }
             if (restored.contains(slot) || !canRender(slot) || slot.promoting || slot.launching || slot.frozen
                     || MiStepLiveSwap64.isBorrowingPeer(slot.controller, frame.id, frame.token)
+                    || MiStepLegacyTaskMotion.isBorrowingPeer(slot.controller, frame.id, frame.token)
                     || !mayWriteSideSurface(slot)
                     || frame.scene != sceneEpoch || frame.binding != slot.taskEpoch
                     || frame.id != slot.taskId || !frame.token.equals(slot.taskToken)
@@ -3361,6 +3972,8 @@ public final class MiStepHost {
     private void setZoomState(boolean on) {
         on = on && !keyguardLocked && screenOn;
         zoomed = on;
+        if (!on && portalSource != null) portalSource.close();
+        publishDragSourceUser();
         HostEntry.setHostZoomed(on);
         MiStepStatusBarSampling.geometryChanged();
         HotZoneGesture.raiseAll(ctx);
@@ -3377,6 +3990,23 @@ public final class MiStepHost {
     private volatile float workspaceAlpha = 1f;
     private boolean workspaceEntering;
     private long workspaceZoomStart;
+    /** 手机竖屏两拍长方体进出场动画的方向、复写态、硬件层缓存与零分配缓冲。 */
+    private boolean workspaceAnimatingEnter = true;
+    private boolean workspaceCubeApplied;
+    private boolean workspaceTopLayerHeld;
+    private boolean workspaceCubeTopSettled;
+    private boolean workspaceCubeSideHidden;
+    private boolean workspaceSideBackingMoved;
+    private boolean workspaceTopClipApplied;
+    private static java.lang.reflect.Constructor<?> sSurfaceTxCtor;
+    private final float[] workspaceTopSrc = new float[8];
+    private final float[] workspaceTopQuad = new float[8];
+    private final float[] workspaceSideTransform = new float[4];
+    private final float[] workspaceSlotOrigin = new float[2];
+    private final int[] workspaceSideClip = new int[4];
+    private final Rect workspaceSideClipRect = new Rect();
+    private final Rect workspaceTopClipRect = new Rect();
+    private final android.graphics.Matrix workspaceTopMatrix = new android.graphics.Matrix();
     private MiStepLiveBackdrop workspaceBackdrop;
     private View workspaceBackdropOwner;
     private View.OnAttachStateChangeListener workspaceBackdropDetach;
@@ -3386,21 +4016,33 @@ public final class MiStepHost {
         final long generation = ++workspaceGeneration;
         workspaceEntering = true;
         zoomAnimUntil = SystemClock.uptimeMillis() + 1000L;
+        MiStepLiquidGlass.warmup();
         setWorkspaceAlpha(0f);
         awaitWorkspaceFrame(generation, 0, ready);
     }
 
     private void prepareWorkspaceBackdrop(long generation, int attempt, Runnable ready) {
-        if(generation!=workspaceGeneration || root==null || scene!=ACTIVE && scene!=RESUMING)return;
-        if(layout.tabletLandscape && wallpaperBackdrop==null && attempt<24) {
-            main.postDelayed(()->prepareWorkspaceBackdrop(generation,attempt+1,ready),16L);return;
+        if (generation != workspaceGeneration || root == null || scene != ACTIVE && scene != RESUMING) return;
+        if (wallpaperBackdrop == null && attempt < 24) {
+            main.postDelayed(() -> prepareWorkspaceBackdrop(generation, attempt + 1, ready), 16L);
+            return;
         }
-        if (!layout.tabletLandscape || workspaceBackdrop != null || wallpaperBackdrop == null) {
-            ready.run(); return;
+        // 手机竖屏与平板横排统一挂载位于主任务下方的全屏物理壁纸层，彻底消除
+        // 进出场跨进程 1 帧相位差黑缝及副格 SurfaceView 打洞移位后的黑色穿透块。
+        if (workspaceBackdrop != null || wallpaperBackdrop == null) {
+            ready.run();
+            return;
         }
         final View owner=root;
-        MiStepWorkspaceBackdrop.acquire(ctx, main, root.getWindowToken(), wallpaperBackdrop,
-                screenW, screenH, backdrop -> {
+        // 手机竖屏选用 360x820 轻量柔焦壁纸（仅 ~1.1MB，较全屏 10.6MB 降低 9 倍显存与主线程绘制耗时）；
+        // 浅色模式不叠黑色暗幕（防止开场整屏灰黑后突然变亮），深色模式沿用与顶栏一致的轻暗幕。
+        boolean phoneTwoBeat = layout != null && !layout.tabletLandscape;
+        Bitmap backdropSource = (phoneTwoBeat && softWallpaperBackdrop != null
+                && !softWallpaperBackdrop.isRecycled()) ? softWallpaperBackdrop : wallpaperBackdrop;
+        int backdropScrim = (phoneTwoBeat && HyperOsStyle.dark(ctx))
+                ? HyperOsStyle.topWallpaperTint(ctx) : 0;
+        MiStepWorkspaceBackdrop.acquire(ctx, main, root.getWindowToken(), backdropSource,
+                screenW, screenH, backdropScrim, backdrop -> {
                     if (generation!=workspaceGeneration || root!=owner || !screenOn || keyguardLocked
                             || scene!=ACTIVE && scene!=RESUMING) {
                         if(backdrop!=null)backdrop.close();return;
@@ -3481,48 +4123,402 @@ public final class MiStepHost {
     private void setWorkspaceAlpha(float value) {
         float previousAlpha = workspaceAlpha;
         workspaceAlpha = Math.max(0f, Math.min(1f, value));
-        if (topBar != null) topBar.setAlpha(workspaceAlpha);
+        boolean animatingCube = layout != null
+                && WorkspaceEntryCubeGeometry.isCoupledCubeActive(layout.tabletLandscape, workspaceAlpha);
+        boolean restoreCube = !animatingCube && workspaceCubeApplied;
+        boolean backingMovesAsDoor = animatingCube && workspaceBackdrop != null;
+        float p1 = animatingCube
+                ? WorkspaceEntryCubeGeometry.beat1Progress(workspaceAlpha, workspaceAnimatingEnter)
+                : workspaceAlpha;
+        float p2 = animatingCube
+                ? WorkspaceEntryCubeGeometry.beat2Progress(workspaceAlpha, workspaceAnimatingEnter)
+                : workspaceAlpha;
+        float topAlpha = animatingCube ? WorkspaceEntryCubeGeometry.topAlpha(p1) : workspaceAlpha;
+        float sideAlpha = animatingCube ? WorkspaceEntryCubeGeometry.sideAlpha(p2) : workspaceAlpha;
+        if (topBar != null) {
+            if (animatingCube && !topFace && topBar.getWidth() > 0 && topBar.getHeight() > 0) {
+                if (p1 >= 1f) {
+                    // 第 2 拍期间控制中心已翻平落位，立即释放硬件缓存层并保持零畸变稳态展示。
+                    if (!workspaceCubeTopSettled) {
+                        // 第 2 拍期间只清矩阵/置 alpha；硬件层留到 onAnimationEnd 统一释放，
+                        // 避免在副格翻门中段触发一次窗口 relayout 长帧。
+                        topBar.setAnimationMatrix(null);
+                        topBar.setAlpha(1f);
+                        workspaceCubeTopSettled = true;
+                    }
+                } else {
+                    workspaceCubeTopSettled = false;
+                    // OS4 原生 setMiGlass 在离屏硬件层 FBO 内无法采样背景会灰黑；仅在非原生档启用硬件层缓存省去每帧 AGSL 重绘。
+                    if (shouldCacheTopCubeLayer() && !workspaceTopLayerHeld) {
+                        topBar.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+                        workspaceTopLayerHeld = true;
+                    }
+                    int topW = topBar.getWidth(), topH = topBar.getHeight();
+                    if (WorkspaceEntryCubeGeometry.topQuad(
+                            workspaceTopQuad, p1, topW, topH, layout.mainOffsetY)) {
+                        workspaceTopSrc[0] = 0f; workspaceTopSrc[1] = 0f;
+                        workspaceTopSrc[2] = topW; workspaceTopSrc[3] = 0f;
+                        workspaceTopSrc[4] = topW; workspaceTopSrc[5] = topH;
+                        workspaceTopSrc[6] = 0f; workspaceTopSrc[7] = topH;
+                        workspaceTopMatrix.reset();
+                        if (workspaceTopMatrix.setPolyToPoly(workspaceTopSrc, 0, workspaceTopQuad, 0, 4)) {
+                            // 仅更新矩阵并标记父容器重合成，绝不调 topBar.invalidate() 毁掉硬件层缓存。
+                            topBar.setAnimationMatrix(new android.graphics.Matrix(workspaceTopMatrix));
+                            topBar.setAlpha(topAlpha);
+                            if (topLiveClip != null) topLiveClip.invalidate();
+                        } else {
+                            topBar.setAnimationMatrix(null);
+                            topBar.setAlpha(0f);
+                        }
+                    } else {
+                        topBar.setAnimationMatrix(null);
+                        topBar.setAlpha(0f);
+                    }
+                }
+            } else {
+                if (workspaceTopLayerHeld) {
+                    topBar.setLayerType(View.LAYER_TYPE_NONE, null);
+                    workspaceTopLayerHeld = false;
+                }
+                workspaceCubeTopSettled = false;
+                topBar.setAnimationMatrix(null);
+                topBar.setAlpha(workspaceAlpha);
+            }
+        }
         if (tabletTools != null) tabletTools.setAlpha(workspaceAlpha);
         if (topTaskPane != null) topTaskPane.setAlpha(workspaceAlpha);
-        boolean movingBackdrop = layout != null && layout.tabletLandscape;
+        // 手机竖屏已挂底层物理壁纸时跳过每帧全屏挖孔重绘；无物理壁纸降级时保留挖孔防黑底。
+        boolean movingBackdrop = layout != null && (layout.tabletLandscape || (animatingCube && !backingMovesAsDoor));
         android.graphics.RectF hole = movingBackdrop ? workspaceMainHole() : null;
-        updateWorkspaceBacking(topStripBacking, hole);
-        updateWorkspaceBacking(mainGapBacking, hole);
+        if (backingMovesAsDoor) {
+            if (topStripBacking != null) {
+                if (topStripBacking.getBackground() instanceof WallpaperCropDrawable)
+                    ((WallpaperCropDrawable) topStripBacking.getBackground()).setMainHole(null);
+                if (p1 >= 1f) {
+                    if (workspaceTopClipApplied) {
+                        topStripBacking.setClipBounds(null);
+                        workspaceTopClipApplied = false;
+                    }
+                    LiveSwapVisualLease.writeAlpha(topStripBacking, 1f);
+                } else {
+                    // 第 1 拍按实时主屏顶边做零重绘 GPU 裁剪，既不遮挡缩小中的主屏，
+                    // 又始终为顶栏原生 setMiGlass 提供明亮的窗口内壁纸采样，消除灰黑闪亮。
+                    int clipBottom = Math.max(0, Math.min(layout.topStrip,
+                            Math.round(WorkspaceEntryCubeGeometry.mainTop(p1, layout.mainOffsetY))));
+                    workspaceTopClipRect.set(0, 0, screenW, clipBottom);
+                    topStripBacking.setClipBounds(workspaceTopClipRect);
+                    workspaceTopClipApplied = true;
+                    LiveSwapVisualLease.writeAlpha(topStripBacking, clipBottom > 0 ? 1f : 0f);
+                }
+            }
+            if (mainGapBacking != null) {
+                if (mainGapBacking.getBackground() instanceof WallpaperCropDrawable)
+                    ((WallpaperCropDrawable) mainGapBacking.getBackground()).setMainHole(null);
+                LiveSwapVisualLease.writeAlpha(mainGapBacking, 0f);
+            }
+        } else {
+            if (workspaceTopClipApplied && topStripBacking != null) {
+                topStripBacking.setClipBounds(null);
+                workspaceTopClipApplied = false;
+            }
+            updateWorkspaceBacking(topStripBacking, hole);
+            updateWorkspaceBacking(mainGapBacking, hole);
+        }
+        float sx = 1f, sy = 1f, txX = 0f, txY = 0f;
+        if (animatingCube) {
+            workspaceCubeApplied = true;
+            WorkspaceEntryCubeGeometry.sideTransform(workspaceSideTransform, p1, p2,
+                    screenW, screenH, layout.topStrip, layout.mainWidth, layout.sideWidth,
+                    layout.mainOnRight, layout.mainScale, layout.mainOffsetX, layout.mainOffsetY);
+            sx = workspaceSideTransform[0];
+            sy = workspaceSideTransform[1];
+            txX = workspaceSideTransform[2];
+            txY = workspaceSideTransform[3];
+            WorkspaceEntryCubeGeometry.sideClipBounds(workspaceSideClip, p1,
+                    screenW, screenH, layout.mainOnRight, layout.mainScale,
+                    layout.mainOffsetX, layout.mainOffsetY);
+            if (sideInputViewport != null) {
+                workspaceSideClipRect.set(workspaceSideClip[0], workspaceSideClip[1],
+                        workspaceSideClip[2], workspaceSideClip[3]);
+                sideInputViewport.setClipBounds(workspaceSideClipRect);
+            }
+        } else if (restoreCube) {
+            workspaceCubeApplied = false;
+            workspaceCubeSideHidden = false;
+            updateSideInputViewportBounds();
+        }
+        boolean skipHiddenSideFrame = animatingCube && sideAlpha <= 0f && workspaceCubeSideHidden;
+        if (animatingCube) workspaceCubeSideHidden = sideAlpha <= 0f;
+        if (skipHiddenSideFrame) {
+            // 第 1 拍前半段副栏与空格子面板均已隐身，跳过重复属性写入与 SurfaceControl 事务。
+            return;
+        }
         Object tx = null;
+        Object hostRoot = (animatingCube || restoreCube) ? safeLiveHostRootSurface() : null;
         try {
             Object viewport = sideViewport;
-            if (viewport != null && (retainedResumeStaging() || (previousAlpha == 0f && workspaceAlpha > 0f))
-                    && Boolean.TRUE.equals(XposedHelpers.callMethod(viewport, "isValid"))) {
-                tx = Class.forName("android.view.SurfaceControl$Transaction").getDeclaredConstructor().newInstance();
-                // Keep the row group concealed even if a native finish resets individual parents.
-                XposedHelpers.callMethod(tx, "setAlpha", viewport, workspaceAlpha == 0f ? 0f : 1f);
+            boolean viewportValid = viewport != null
+                    && Boolean.TRUE.equals(XposedHelpers.callMethod(viewport, "isValid"));
+            if (viewportValid) {
+                if (animatingCube) {
+                    if (sSurfaceTxCtor == null) sSurfaceTxCtor = Class.forName("android.view.SurfaceControl$Transaction").getDeclaredConstructor();
+                    tx = sSurfaceTxCtor.newInstance();
+                    // 动画期临时把副栏容器层抬到壁纸底板之上，与主屏/顶栏零重叠并保持真实应用层。
+                    XposedHelpers.callMethod(tx, "setLayer", viewport, 1);
+                    XposedHelpers.callMethod(tx, "setMatrix", viewport, sx, 0f, 0f, sy);
+                    XposedHelpers.callMethod(tx, "setPosition", viewport, txX, txY);
+                    XposedHelpers.callMethod(tx, "setAlpha", viewport, sideAlpha);
+                } else if (restoreCube) {
+                    if (sSurfaceTxCtor == null) sSurfaceTxCtor = Class.forName("android.view.SurfaceControl$Transaction").getDeclaredConstructor();
+                    tx = sSurfaceTxCtor.newInstance();
+                    XposedHelpers.callMethod(tx, "setLayer", viewport, -2);
+                    XposedHelpers.callMethod(tx, "setMatrix", viewport, 1f, 0f, 0f, 1f);
+                    XposedHelpers.callMethod(tx, "setPosition", viewport, 0f, 0f);
+                    XposedHelpers.callMethod(tx, "setAlpha", viewport, workspaceAlpha == 0f ? 0f : 1f);
+                } else if (retainedResumeStaging() || (previousAlpha == 0f && workspaceAlpha > 0f)) {
+                    if (sSurfaceTxCtor == null) sSurfaceTxCtor = Class.forName("android.view.SurfaceControl$Transaction").getDeclaredConstructor();
+                    tx = sSurfaceTxCtor.newInstance();
+                    // Keep the row group concealed even if a native finish resets individual parents.
+                    XposedHelpers.callMethod(tx, "setAlpha", viewport, workspaceAlpha == 0f ? 0f : 1f);
+                }
             }
             for (int i = 1; i < slots.length; i++) {
-                if (i < SLOT_COUNT) updateWorkspaceBacking(sideBackingViews[i], hole);
+                if (i < SLOT_COUNT) {
+                    View backing = sideBackingViews[i];
+                    if (backing != null) {
+                        if (backingMovesAsDoor && i != SLOT_TOP) {
+                            // 空格子磨砂面板与加号、真实小窗共用同一翻门变换，进退场整体主动翻开与收起。
+                            workspaceSideBackingMoved = true;
+                            if (backing.getBackground() instanceof WallpaperCropDrawable)
+                                ((WallpaperCropDrawable) backing.getBackground()).setMainHole(null);
+                            if (sideAlpha <= 0f) {
+                                LiveSwapVisualLease.writeAlpha(backing, 0f);
+                            } else {
+                                backing.setPivotX(0f);
+                                backing.setPivotY(0f);
+                                backing.setScaleX(sx);
+                                backing.setScaleY(sy);
+                                WorkspaceEntryCubeGeometry.slotOrigin(
+                                        workspaceSlotOrigin, workspaceSideTransform,
+                                        backing.getLeft(), backing.getTop());
+                                backing.setX(workspaceSlotOrigin[0]);
+                                backing.setY(workspaceSlotOrigin[1]);
+                                LiveSwapVisualLease.writeAlpha(backing, taskCellsCovered ? 0f : sideAlpha);
+                            }
+                        } else {
+                            if (workspaceSideBackingMoved && i != SLOT_TOP) {
+                                backing.setScaleX(1f);
+                                backing.setScaleY(1f);
+                                backing.setTranslationX(0f);
+                                backing.setTranslationY(0f);
+                            }
+                            updateWorkspaceBacking(backing, hole);
+                        }
+                    }
+                }
                 Slot slot = slots[i];
                 if (slot == null) continue;
-                LiveSwapVisualLease.writeAlpha(slot.hint,
-                        taskCellsCovered && slot.index != SLOT_TOP ? 0f : workspaceAlpha);
-                if (slot.hint != null && slot.hint.getBackground() instanceof WallpaperCropDrawable)
-                    ((WallpaperCropDrawable) slot.hint.getBackground()).setMainHole(hole);
-                if (slot.hint != null && slot.hint.getBackground()!=null)
-                    slot.hint.getBackground().setAlpha(255);
-                if (!ownsCellPresentation(slot)) continue;
+                boolean sideCell = slot.index != SLOT_TOP;
+                if (slot.hint != null) {
+                    if (animatingCube && sideCell && slot.rect != null) {
+                        if (sideAlpha <= 0f) {
+                            LiveSwapVisualLease.writeAlpha(slot.hint, 0f);
+                        } else {
+                            slot.hint.setPivotX(0f);
+                            slot.hint.setPivotY(0f);
+                            slot.hint.setScaleX(sx);
+                            slot.hint.setScaleY(sy);
+                            WorkspaceEntryCubeGeometry.slotOrigin(
+                                    workspaceSlotOrigin, workspaceSideTransform, slot.rect[0], slot.rect[1]);
+                            slot.hint.setX(workspaceSlotOrigin[0]);
+                            slot.hint.setY(workspaceSlotOrigin[1]);
+                            LiveSwapVisualLease.writeAlpha(slot.hint, taskCellsCovered ? 0f : sideAlpha);
+                        }
+                    } else {
+                        if (restoreCube && sideCell) {
+                            slot.hint.setScaleX(1f);
+                            slot.hint.setScaleY(1f);
+                            if (slot.rect != null) {
+                                slot.hint.setX(slot.rect[0]);
+                                slot.hint.setY(slot.rect[1]);
+                            }
+                        }
+                        LiveSwapVisualLease.writeAlpha(slot.hint,
+                                taskCellsCovered && sideCell ? 0f : workspaceAlpha);
+                    }
+                    if (slot.hint.getBackground() instanceof WallpaperCropDrawable)
+                        ((WallpaperCropDrawable) slot.hint.getBackground()).setMainHole(hole);
+                    if (slot.hint.getBackground() != null)
+                        slot.hint.getBackground().setAlpha(255);
+                }
+                Object surface = getSurfaceField(slot.controller, "mSurfaceControl");
+                boolean surfaceValid = surface != null
+                        && Boolean.TRUE.equals(XposedHelpers.callMethod(surface, "isValid"));
+                boolean underViewport = sideCell && viewportValid
+                        && slot.sideViewportParent == viewport && slot.sideViewportSurface == surface;
+                if (!ownsCellPresentation(slot)) {
+                    if (restoreCube && sideCell && surfaceValid && !underViewport
+                            && !slot.promoting && !slot.launching && !slot.frozen) {
+                        if (tx == null) {
+                            if (sSurfaceTxCtor == null) sSurfaceTxCtor = Class.forName("android.view.SurfaceControl$Transaction").getDeclaredConstructor();
+                            tx = sSurfaceTxCtor.newInstance();
+                        }
+                        applySideSurfaceLayer(tx, surface, hostRoot, -2);
+                        XposedHelpers.callMethod(tx, "setMatrix", surface, 1f, 0f, 0f, 1f);
+                        if (slot.rect != null)
+                            XposedHelpers.callMethod(tx, "setPosition", surface, (float) slot.rect[0], (float) slot.rect[1]);
+                    }
+                    continue;
+                }
                 boolean visible = cellPresentationVisible(slot);
                 if (slot.view != null) slot.view.setAlpha(visible ? 1f : 0f);
-                Object surface = getSurfaceField(slot.controller, "mSurfaceControl");
-                if (surface == null || !Boolean.TRUE.equals(XposedHelpers.callMethod(surface, "isValid"))) continue;
-                if (tx == null) tx = Class.forName("android.view.SurfaceControl$Transaction").getDeclaredConstructor().newInstance();
-                XposedHelpers.callMethod(tx, "setAlpha", surface, visible ? workspaceAlpha : 0f);
+                if (!surfaceValid) continue;
+                if (tx == null) {
+                    if (sSurfaceTxCtor == null) sSurfaceTxCtor = Class.forName("android.view.SurfaceControl$Transaction").getDeclaredConstructor();
+                    tx = sSurfaceTxCtor.newInstance();
+                }
+                if (animatingCube && sideCell) {
+                    if (underViewport) {
+                        // 已挂在 sideViewport 下：透明度与几何变换均由容器层统一承载，避免双重相乘。
+                        XposedHelpers.callMethod(tx, "setAlpha", surface, visible ? 1f : 0f);
+                    } else if (slot.rect != null) {
+                        // 固定三格等直接挂宿主下的真实副任务：施加与 sideViewport 完全等价的翻门变换。
+                        WorkspaceEntryCubeGeometry.slotOrigin(
+                                workspaceSlotOrigin, workspaceSideTransform, slot.rect[0], slot.rect[1]);
+                        applySideSurfaceLayer(tx, surface, hostRoot, 1);
+                        XposedHelpers.callMethod(tx, "setMatrix", surface, sx, 0f, 0f, sy);
+                        XposedHelpers.callMethod(tx, "setPosition", surface,
+                                workspaceSlotOrigin[0], workspaceSlotOrigin[1]);
+                        XposedHelpers.callMethod(tx, "setAlpha", surface, visible ? sideAlpha : 0f);
+                    } else {
+                        XposedHelpers.callMethod(tx, "setAlpha", surface, visible ? sideAlpha : 0f);
+                    }
+                } else {
+                    if (restoreCube && sideCell && !underViewport) {
+                        applySideSurfaceLayer(tx, surface, hostRoot, -2);
+                        XposedHelpers.callMethod(tx, "setMatrix", surface, 1f, 0f, 0f, 1f);
+                        if (slot.rect != null)
+                            XposedHelpers.callMethod(tx, "setPosition", surface, (float) slot.rect[0], (float) slot.rect[1]);
+                    }
+                    XposedHelpers.callMethod(tx, "setAlpha", surface, visible ? workspaceAlpha : 0f);
+                }
             }
+            if (!backingMovesAsDoor) workspaceSideBackingMoved = false;
             if (tx != null) XposedHelpers.callMethod(tx, "apply");
         } catch (Throwable error) { log("workspace surface fade: " + error); }
         finally { closeSurfaceObject(tx, "close"); }
     }
 
+    /** 非 OS4 原生玻璃档才在翻滚期间启用硬件层缓存，避免离屏 FBO 破坏 setMiGlass 实时采样。 */
+    private static boolean shouldCacheTopCubeLayer() {
+        return MiStepLiquidGlass.tier() != LiquidGlassSpec.TIER_NATIVE;
+    }
+
+    /** 安全获取 VRI-MiStepHost 根图层；分离或不可用时返回 null，不中断复位流程。 */
+    private Object safeLiveHostRootSurface() {
+        try {
+            return liveHostRootSurface();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * 调整直接挂在 SurfaceView 下的侧格层序：Android 17（OS4）中 SurfaceView 位于中间容器
+     * Bounds for - MiStepHost 之下，必须用 setRelativeLayer(surface, hostRoot, layer)
+     * 维持 relativeParentId=VRI-MiStepHost；直接调用 setLayer 会清空相对父层，导致侧格浮到宿主上方并抢占触摸。
+     */
+    private static void applySideSurfaceLayer(Object tx, Object surface, Object hostRoot, int layer) {
+        if (hostRoot != null) {
+            XposedHelpers.callMethod(tx, "setRelativeLayer", surface, hostRoot, layer);
+        } else {
+            XposedHelpers.callMethod(tx, "setLayer", surface, layer);
+        }
+    }
+
+    /** 锁屏挂起或屏幕尺寸变更中止动画时，立刻复位全部连体矩阵、硬件缓存层、顶栏裁剪、空格子面板与相对层序。 */
+    private void resetWorkspaceCubeVisuals() {
+        if (!workspaceCubeApplied && !workspaceTopLayerHeld && !workspaceSideBackingMoved
+                && !workspaceTopClipApplied) return;
+        workspaceCubeApplied = false;
+        workspaceCubeTopSettled = false;
+        workspaceCubeSideHidden = false;
+        if (topBar != null) {
+            if (workspaceTopLayerHeld) {
+                topBar.setLayerType(View.LAYER_TYPE_NONE, null);
+                workspaceTopLayerHeld = false;
+            }
+            topBar.setAnimationMatrix(null);
+        }
+        if (workspaceTopClipApplied && topStripBacking != null) {
+            topStripBacking.setClipBounds(null);
+            workspaceTopClipApplied = false;
+        }
+        if (workspaceSideBackingMoved) {
+            workspaceSideBackingMoved = false;
+            for (int i = 1; i < SLOT_COUNT; i++) {
+                View backing = sideBackingViews[i];
+                if (backing != null && i != SLOT_TOP) {
+                    backing.setScaleX(1f);
+                    backing.setScaleY(1f);
+                    backing.setTranslationX(0f);
+                    backing.setTranslationY(0f);
+                }
+            }
+        }
+        updateSideInputViewportBounds();
+        Object tx = null;
+        Object hostRoot = safeLiveHostRootSurface();
+        try {
+            Object viewport = sideViewport;
+            boolean viewportValid = viewport != null
+                    && Boolean.TRUE.equals(XposedHelpers.callMethod(viewport, "isValid"));
+            if (viewportValid) {
+                if (sSurfaceTxCtor == null) sSurfaceTxCtor = Class.forName("android.view.SurfaceControl$Transaction").getDeclaredConstructor();
+                tx = sSurfaceTxCtor.newInstance();
+                XposedHelpers.callMethod(tx, "setLayer", viewport, -2);
+                XposedHelpers.callMethod(tx, "setMatrix", viewport, 1f, 0f, 0f, 1f);
+                XposedHelpers.callMethod(tx, "setPosition", viewport, 0f, 0f);
+            }
+            for (int i = 1; i < slots.length; i++) {
+                Slot slot = slots[i];
+                if (slot == null || slot.index == SLOT_TOP) continue;
+                if (slot.hint != null) {
+                    slot.hint.setScaleX(1f);
+                    slot.hint.setScaleY(1f);
+                    if (slot.rect != null) {
+                        slot.hint.setX(slot.rect[0]);
+                        slot.hint.setY(slot.rect[1]);
+                    }
+                }
+                if (slot.promoting || slot.launching || slot.frozen) continue;
+                Object surface = getSurfaceField(slot.controller, "mSurfaceControl");
+                boolean surfaceValid = surface != null
+                        && Boolean.TRUE.equals(XposedHelpers.callMethod(surface, "isValid"));
+                boolean underViewport = viewportValid
+                        && slot.sideViewportParent == viewport && slot.sideViewportSurface == surface;
+                if (surfaceValid && !underViewport) {
+                    if (tx == null) {
+                        if (sSurfaceTxCtor == null) sSurfaceTxCtor = Class.forName("android.view.SurfaceControl$Transaction").getDeclaredConstructor();
+                        tx = sSurfaceTxCtor.newInstance();
+                    }
+                    applySideSurfaceLayer(tx, surface, hostRoot, -2);
+                    XposedHelpers.callMethod(tx, "setMatrix", surface, 1f, 0f, 0f, 1f);
+                    if (slot.rect != null)
+                        XposedHelpers.callMethod(tx, "setPosition", surface, (float) slot.rect[0], (float) slot.rect[1]);
+                }
+            }
+            if (tx != null) XposedHelpers.callMethod(tx, "apply");
+        } catch (Throwable error) { log("workspace cube reset: " + error); }
+        finally { closeSurfaceObject(tx, "close"); }
+    }
+
     private android.graphics.RectF workspaceMainHole() {
-        float scale = 1f + (layout.mainScale - 1f) * workspaceAlpha;
-        float x = layout.mainOffsetX * workspaceAlpha, y = layout.mainOffsetY * workspaceAlpha;
+        float p = (layout != null && !layout.tabletLandscape)
+                ? WorkspaceEntryCubeGeometry.beat1Progress(workspaceAlpha, workspaceAnimatingEnter)
+                : workspaceAlpha;
+        float scale = 1f + (layout.mainScale - 1f) * p;
+        float x = layout.mainOffsetX * p, y = layout.mainOffsetY * p;
         return new android.graphics.RectF(x, y, x + screenW * scale, y + screenH * scale);
     }
 
@@ -3535,7 +4531,8 @@ public final class MiStepHost {
         boolean wallpaper = view.getBackground() instanceof WallpaperCropDrawable;
         // A cold Host still has plain page-color placeholders. They cannot cut
         // out the full-size main task, so keep them hidden until entry fades in.
-        view.setAlpha(hole != null && wallpaper ? 1f : workspaceAlpha);
+        // The live backdrop owns the empty-cell drawings until Host takes over.
+        LiveSwapVisualLease.writeAlpha(view, hole != null && wallpaper ? 1f : workspaceAlpha);
         if (wallpaper)
             ((WallpaperCropDrawable) view.getBackground()).setMainHole(hole);
     }
@@ -3544,10 +4541,16 @@ public final class MiStepHost {
         android.animation.ValueAnimator previous = workspaceAnimator;
         workspaceAnimator = null;
         if (previous != null) previous.cancel();
+        workspaceAnimatingEnter = entering;
         final float from = entering ? 0f : workspaceAlpha;
+        boolean phoneTwoBeat = layout != null && !layout.tabletLandscape;
+        final long durationMs = phoneTwoBeat ? WorkspaceEntryCubeGeometry.TOTAL_DURATION_MS : ZOOM_ANIM_MS;
         android.animation.ValueAnimator animator = android.animation.ValueAnimator.ofFloat(from, entering ? 1f : 0f);
-        animator.setDuration(ZOOM_ANIM_MS);
-        animator.setInterpolator(new android.view.animation.PathInterpolator(.34f, .69f, .1f, 1f));
+        animator.setDuration(durationMs);
+        // 手机竖屏使用线性总时间轴，内部按两拍分别套用 easeBeat1 / easeBeat2；平板横排保持原曲线不变。
+        animator.setInterpolator(phoneTwoBeat
+                ? new android.view.animation.LinearInterpolator()
+                : new android.view.animation.PathInterpolator(.34f, .69f, .1f, 1f));
         animator.addUpdateListener(value -> {
             if (workspaceAnimator == animator && generation == workspaceGeneration)
                 setWorkspaceAlpha((Float) value.getAnimatedValue());
@@ -3562,12 +4565,23 @@ public final class MiStepHost {
             }
         });
         workspaceAnimator = animator;
-        if (layout.tabletLandscape) animator.setStartDelay(Math.max(0L,
-                workspaceZoomStart - SystemClock.uptimeMillis()));
+        if (entering && phoneTwoBeat && topBar != null && !topFace && shouldCacheTopCubeLayer()
+                && topBar.getWidth() > 0 && topBar.getHeight() > 0 && !workspaceTopLayerHeld) {
+            topBar.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+            workspaceTopLayerHeld = true;
+        }
+        // 手机竖屏宿主相对服务端延后 28ms 起播，抵消 WMS traversal + SF 合成管线延迟。
+        long hostStart = workspaceZoomStart > 0L
+                ? (phoneTwoBeat
+                        ? workspaceZoomStart + WorkspaceEntryCubeGeometry.PHONE_HOST_PHASE_OFFSET_MS
+                        : workspaceZoomStart)
+                : 0L;
+        if (hostStart > 0L) animator.setStartDelay(Math.max(0L,
+                hostStart - SystemClock.uptimeMillis()));
         animator.start();
-        if (layout.tabletLandscape && SystemClock.uptimeMillis() > workspaceZoomStart)
-            animator.setCurrentPlayTime(Math.min(ZOOM_ANIM_MS,
-                    SystemClock.uptimeMillis() - workspaceZoomStart));
+        if (hostStart > 0L && SystemClock.uptimeMillis() > hostStart)
+            animator.setCurrentPlayTime(Math.min(durationMs,
+                    SystemClock.uptimeMillis() - hostStart));
     }
     /** 动画期间宿主不得写普通稳态（会取消动画）；心跳按此时间窗跳过。 */
     private volatile long zoomAnimUntil;
@@ -3580,10 +4594,17 @@ public final class MiStepHost {
     private void writeZoomAnimated(boolean on) {
         final long generation = ++zoomCommandGeneration;
         final String steady = on ? zoomOnCommand() : "1 0 0";
-        zoomAnimUntil = android.os.SystemClock.uptimeMillis() + ZOOM_ANIM_MS + 250L;
-        workspaceZoomStart = layout.tabletLandscape ? SystemClock.uptimeMillis() + 32L : 0L;
-        writeZoomLine("anim " + steady + " " + ZOOM_ANIM_MS
-                + (workspaceZoomStart > 0 ? " at=" + workspaceZoomStart : ""));
+        boolean phoneTwoBeat = layout != null && !layout.tabletLandscape;
+        long totalMs = phoneTwoBeat ? WorkspaceEntryCubeGeometry.TOTAL_DURATION_MS : ZOOM_ANIM_MS;
+        long wmDuration = phoneTwoBeat ? WorkspaceEntryCubeGeometry.BEAT1_DURATION_MS : ZOOM_ANIM_MS;
+        zoomAnimUntil = android.os.SystemClock.uptimeMillis() + totalMs + 250L;
+        // 平板维持原 32ms 同源起播；手机竖屏进场第 1 拍立即起缩（282ms），退场对称倒放延后 158ms 等小窗先折回。
+        workspaceZoomStart = SystemClock.uptimeMillis() + (phoneTwoBeat ? 16L : 32L);
+        long wmStart = (phoneTwoBeat && !on)
+                ? workspaceZoomStart + WorkspaceEntryCubeGeometry.EXIT_MAIN_DELAY_MS
+                : workspaceZoomStart;
+        writeZoomLine("anim " + steady + " " + wmDuration
+                + (wmStart > 0 ? " at=" + wmStart : ""));
         main.postDelayed(() -> {
             if (!ZoomLifecyclePolicy.shouldApplyDelayedWrite(generation,
                     zoomCommandGeneration, on, zoomed)) {
@@ -3591,7 +4612,7 @@ public final class MiStepHost {
                 return;
             }
             writeZoomLine(steady);
-        }, ZOOM_ANIM_MS + 150L);
+        }, totalMs + 150L);
     }
 
     private void writeZoom(boolean on) {
@@ -3633,6 +4654,7 @@ public final class MiStepHost {
     /** 广播直投：绕过 system_server 读 SystemUI 私有文件的权限/SELinux 限制。 */
     private void broadcastZoom(String command, long issuedAt) {
         try {
+            long issuedElapsed = SystemClock.elapsedRealtime();
             String encoded = ZoomChannelState.encode(command, issuedAt);
             String steady = command.trim();
             if (steady.startsWith("anim")) {
@@ -3641,6 +4663,7 @@ public final class MiStepHost {
                 steady = parts[1] + " " + parts[2] + " " + parts[3];
             }
             boolean changed = !command.equals(lastBroadcastZoom);
+            publishDragSourceUser();
             try {
                 // A heartbeat renews the timestamp too; rereading Settings must not renew it.
                 if (!android.provider.Settings.Global.putString(ctx.getContentResolver(), "mistep_zoom", encoded)) {
@@ -3655,6 +4678,7 @@ public final class MiStepHost {
             float offsetX = Float.parseFloat(parts[2]);
             android.content.Intent intent = new android.content.Intent("com.jiusis.mistep.ZOOM");
             intent.putExtra("request", encoded);
+            intent.putExtra("issuedElapsed", issuedElapsed);
             intent.putExtra("scale", scale);
             intent.putExtra("offsetY", offsetY);
             intent.putExtra("offsetX", offsetX);
@@ -3676,6 +4700,7 @@ public final class MiStepHost {
             try {
                 registerDesktopIconReceiver();
                 buildLayout();
+                MiStepClipboard.get(ctx).cropSource(this::cropRegion);
                 createSubViews();
                 registerWallpaperReceiver();
                 main.postDelayed(this::collapseStatusBarPanels, 220L);
@@ -3707,6 +4732,15 @@ public final class MiStepHost {
                 + " mainScale=" + mainScale() + " cellScale=" + cellScale());
 
         root = new FrameLayout(ctx) {
+            @Override public boolean dispatchDragEvent(android.view.DragEvent event) {
+                if (contentDrag != null && contentDrag.dispatch(event)) {
+                    if (portalSource != null && event.getAction() == android.view.DragEvent.ACTION_DRAG_STARTED)
+                        portalSource.otherDragStarted();
+                    return true;
+                }
+                return super.dispatchDragEvent(event);
+            }
+
             @Override public boolean dispatchTouchEvent(MotionEvent event) {
                 if (transitionInput != null && transitionInput.consume(event.getActionMasked())) return true;
                 boolean wasCaptured = sideCaptured;
@@ -3721,6 +4755,11 @@ public final class MiStepHost {
                 return super.dispatchTouchEvent(event) || sideArmed;
             }
         };
+        contentDrag = new MiStepContentDrag(root, this::canReceiveContentDrag,
+                this::contentDragTarget, this::promoteContentDragTarget, this::isCurrentDragRecipient,
+                this::contentShareRailBounds, this::currentUserId,
+                description -> portalSource == null ? null : portalSource.nativeLift(description),
+                this::separateShareRail, this::showDragHint);
         transitionInput = new MiStepTransitionInput(root, this::acquireTransitionInputWindow, this::releaseTransitionInputWindow, blocked -> {
             liveSwapInputBlocked = blocked;
             for (Slot slot : slots) if (slot != null && slot.index > 0) updateTouchRegion(slot);
@@ -3730,7 +4769,10 @@ public final class MiStepHost {
         root.setBackgroundColor(0x00000000);
         root.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
             @Override public void onViewAttachedToWindow(View view) { observeSideViewportRoot(view); }
-            @Override public void onViewDetachedFromWindow(View view) {}
+            @Override public void onViewDetachedFromWindow(View view) {
+                if (view == root && contentDrag != null) contentDrag.close();
+                if (view == root && portalSource != null) portalSource.close();
+            }
         });
         installHostTouchRegion();
 
@@ -3760,9 +4802,16 @@ public final class MiStepHost {
         } catch (Throwable t) {
             log("cutout mode failed: " + t);
         }
+        // AGSL shader mode samples the wallpaper for the top controls and must
+        // leave the full-screen Host content sharp on MIUI 14.
+        if (MiStepLiquidGlass.tier() != LiquidGlassSpec.TIER_SHADER)
+            MiStepLiquidGlass.windowBlur(wm, lp, ctx.getResources().getDisplayMetrics().density);
         wm.addView(root, lp);
         registerDefaultDisplayListener();
-        createMirrorLayer();
+        // A13's debug mirror can use the existing Host Surface. Avoid a second
+        // full-screen window and BLAST buffer on every legacy entry.
+        if (Build.VERSION.SDK_INT != 33 || !ShellCompat.isLegacyTaskViewMode(ctx.getClassLoader()))
+            createMirrorLayer();
         log("host 2.9.41 HyperOS glass added " + w + "x" + h
                 + " privateFlags=0x" + Integer.toHexString(
                         XposedHelpers.getIntField(lp, "privateFlags")));
@@ -3779,10 +4828,12 @@ public final class MiStepHost {
             }
             topBar = new MiStepTopBar(ctx, layout, quickApps, new MiStepTopBar.Listener() {
                 @Override public void onOpenSettings() { openSettingsInMain(); }
+                @Override public void onMoveMain(boolean right) { moveMainFromHeader(right); }
                 @Override public void onOpenClipboard() {
                     if (scene == ACTIVE && promotion == null && !transferBusy) {
-                        if (layout.tabletLandscape) setTabletToolsOpen(true);
-                        topBar.toggleClipboard(wallpaperBackdrop, screenW, screenH);
+                        topBar.toggleClipboard(workspaceOptions.crossAppDrag, () -> {
+                            if (tabletToolsOpen) setTabletToolsOpen(false, true);
+                        });
                     }
                 }
                 @Override public void onToggleTorch() {
@@ -3793,6 +4844,7 @@ public final class MiStepHost {
                     if (scene == ACTIVE && promotion == null && !transferBusy)
                         MiStepSystemActions.takeScreenshot(ctx);
                 }
+                @Override public void onCropMain() { openCrop(); }
                 @Override public void onScreenRecord() {
                     if (scene == ACTIVE && promotion == null && !transferBusy)
                         MiStepSystemActions.toggleScreenRecord(ctx);
@@ -3812,7 +4864,9 @@ public final class MiStepHost {
                 @Override public void onDragEnd(MotionEvent event) { finishWindowDrag(event); }
                 @Override public void onOpenLandscape() { openTopFace(true); }
                 @Override public void onTaskCellsCovered(boolean covered) { setTaskCellsCovered(covered); }
+                @Override public boolean isAppRunning(QuickApp entry) { return quickAppRunning(entry); }
             });
+            if (contentDrag != null) contentDrag.attachQuickRail(topBar.quickRailView());
             refreshQuickApps();
             topStripBacking = new View(ctx);
             topStripBacking.setBackgroundColor(0xFF1E2420);
@@ -3825,16 +4879,14 @@ public final class MiStepHost {
             topLiveClip.addView(topBar, new FrameLayout.LayoutParams(-1, layout.topStrip));
             topBar.setStatusBarInset(DeviceProfile.statusBarHeightPx(ctx));
             main.post(this::applyWallpaperBackdrops);
-            for (int i = 1; i < CELL_SLOT_COUNT; i++) {
+            for (int i = 1; i < SLOT_TOP; i++) {
                 View backing = new View(ctx);
-                backing.setBackgroundColor(HyperOsStyle.page(ctx));
-                int[] cell=layout.cellBounds(i-1);
-                FrameLayout.LayoutParams rlp =
-                        new FrameLayout.LayoutParams(layout.tabletLandscape?cell[2]-cell[0]:layout.sideWidth, sideSegmentHeight(i));
-                rlp.leftMargin = layout.tabletLandscape?cell[0]:layout.mainOnRight ? 0 : layout.mainWidth;
-                rlp.topMargin = sideSegmentTop(i);
-                backing.setLayoutParams(rlp);
-                root.addView(backing);
+                if (i < CELL_SLOT_COUNT) {
+                    root.addView(backing, sideBackingParams(i));
+                } else {
+                    backing.setVisibility(View.GONE);
+                    root.addView(backing, new FrameLayout.LayoutParams(0, 0));
+                }
                 sideBackingViews[i] = backing;
             }
             log("Mi Step top bar ready shortcuts=" + quickApps.size());
@@ -3936,7 +4988,7 @@ public final class MiStepHost {
         }
         topFace=true;
         tabletTools=topBar.createTabletHeader(layout.toolHeight,
-                ()->setTabletToolsOpen(!tabletToolsOpen));
+                ()->setTabletToolsOpen(!tabletToolsOpen, false));
         topBar.setTabletToolsExpanded(tabletToolsOpen,false);
         tabletTools.setAlpha(workspaceAlpha);
         FrameLayout.LayoutParams p=new FrameLayout.LayoutParams(-1,layout.toolHeight);
@@ -3945,15 +4997,15 @@ public final class MiStepHost {
         updateTopTaskGeometry();
     }
 
-    private void setTabletToolsOpen(boolean open) {
+    private void setTabletToolsOpen(boolean open, boolean clipboardDragging) {
         if (!layout.tabletLandscape || topBar==null || tabletTools==null) return;
         tabletToolsOpen=open;
         if (!open) {
             topBar.closeQuickAppPicker();
-            MiStepClipboard.get(ctx).close();
+            if (!clipboardDragging) MiStepClipboard.get(ctx).close();
             MiStepScanner.closeImmediately();
         }
-        topBar.setTabletToolsExpanded(open,true);
+        topBar.setTabletToolsExpanded(open, !clipboardDragging);
         if (open) {topLiveClip.bringToFront();topBar.bringToFront();}
         tabletTools.bringToFront();
         root.requestLayout();
@@ -4035,7 +5087,7 @@ public final class MiStepHost {
             XposedHelpers.callMethod(wct,"reorder",homeForCollection(selected.task),true);
             XposedHelpers.callMethod(wct,"reorder",selected.task.token,true);
         }
-        XposedHelpers.callMethod(wct,"setForceTranslucent",selected.task.token,translucent);
+        roleWct(wct, "setForceTranslucent", selected.task.token, translucent, null);
         return wct;
     }
 
@@ -4107,6 +5159,7 @@ public final class MiStepHost {
         reparentTopView(upper.view,taskParent);
         reparentTopView(topTaskPane,taskParent);
         upper.rect=slotBounds(upper);applyRect(upper);
+        refreshTopHintBackdrop(upper);
         if(layout.tabletLandscape) {
             topFace=true;
             topLiveClip.setLayoutParams(new FrameLayout.LayoutParams(-1,layout.topStrip));
@@ -4472,11 +5525,11 @@ public final class MiStepHost {
 
     private void adoptTopTask(TopCandidate selected, TopTaskState.Ticket ticket, boolean fromMain) {
         if(!topTaskState.current(ticket,sceneEpoch)) {cancelTopTaskTransition();return;}
-        prepareTopViewport(selected,()->adoptTopTaskPrepared(selected,ticket,fromMain),
+        prepareTopViewport(selected.key,()->adoptTopTaskPrepared(selected,ticket,fromMain),
                 error->topAdoptionFailed(selected,ticket,error));
     }
 
-    private void prepareTopViewport(TopCandidate selected,Runnable ready,Consumer<String> failure) {
+    private void prepareTopViewport(TopTaskState.Key key,Runnable ready,Consumer<String> failure) {
         final java.util.concurrent.atomic.AtomicBoolean completed=new java.util.concurrent.atomic.AtomicBoolean();
         final Runnable timeout=()->{
             if(completed.compareAndSet(false,true))failure.accept("窗口信息准备超时");
@@ -4484,8 +5537,8 @@ public final class MiStepHost {
         try {
             android.os.Bundle row=new android.os.Bundle();
             row.putBinder("owner",desktopSceneOwner);
-            row.putBinder("task",(android.os.IBinder)XposedHelpers.callMethod(selected.task.token,"asBinder"));
-            row.putInt("taskId",selected.key.taskId);row.putInt("userId",selected.key.userId);
+            row.putBinder("task",(android.os.IBinder)XposedHelpers.callMethod(key.token,"asBinder"));
+            row.putInt("taskId",key.taskId);row.putInt("userId",key.userId);
             row.putParcelable("bounds",logicalBounds(slots[SLOT_TOP]));
             main.postDelayed(timeout,1500L);
             ctx.sendOrderedBroadcast(new Intent(MiStepDesktopLaunchBridge.PREPARE_TOP).setPackage("android")
@@ -4765,9 +5818,8 @@ public final class MiStepHost {
                 drawEmptyCellPlus(canvas, getWidth(), getHeight(), getCurrentTextColor(), plus);
             }
         };
-        // SurfaceView clears a hole through the host. Paint above that hole while empty.
-        tv.setBackground(HyperOsStyle.emptyCell(ctx));
         tv.setText("");
+        tv.setBackground(null);
         tv.setTextColor(HyperOsStyle.textSecondary(ctx));
         tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 38f);
         tv.setTypeface(android.graphics.Typeface.create(
@@ -4803,6 +5855,7 @@ public final class MiStepHost {
             return;
         }
         if(slot.index==SLOT_TOP) {
+            refreshTopHintBackdrop(slot);
             ensureCellBackground(slot); updateCellSurfaceVisibility(slot);
             if(topTaskPane!=null)topTaskPane.occupied(slot.occupied && !slot.parked);
             return;
@@ -4812,7 +5865,6 @@ public final class MiStepHost {
         if (slot.hint == null) {
             return;
         }
-        refreshEmptyHintBackdrop(slot);
         if (slot.hint instanceof TextView) {
             TextView label = (TextView) slot.hint;
             label.setText(slot.parked ? "恢复" : "");
@@ -4832,6 +5884,7 @@ public final class MiStepHost {
         // clearSlot/bindTask is only a logical replacement during a native swap;
         // an independent hide here would blank the just-committed real task.
         return !slot.promoting && !slot.launching && cellMotion == null
+                && !slot.launchPopPending && slot.launchPopAnimator == null
                 && !(promotion != null && promotion.nativeSwap && !promotion.cancelled);
     }
 
@@ -4863,10 +5916,24 @@ public final class MiStepHost {
         finally { closeSurfaceObject(tx, "close"); }
     }
 
-    /** Open the destination hole while its opaque empty hint still covers it.
-     * Native preparation owns show/hide; only make its eventual parent nontransparent.
-     */
+    /** Native preparation owns show/hide; open the destination hole over the shared backdrop. */
     private void prepareCellSurface(Slot slot) {
+        if (slot.launchPopPending) {
+            // beta53：在 SurfaceView 打洞前先挂 Z=-100 单格雾面底板，再锁 container alpha=0，
+            // 杜绝冷启动/接管前 1~2 帧的满格闪现或未缩放残帧。
+            beginSideLaunchPopBackdrop(slot);
+            if (slot.view != null) slot.view.setAlpha(1f);
+            Object surface = getSurfaceField(slot.controller, "mSurfaceControl");
+            if (surface == null || !Boolean.TRUE.equals(XposedHelpers.callMethod(surface, "isValid"))) return;
+            Object tx = null;
+            try {
+                tx = Class.forName("android.view.SurfaceControl$Transaction").getDeclaredConstructor().newInstance();
+                XposedHelpers.callMethod(tx, "setAlpha", surface, 0f);
+                XposedHelpers.callMethod(tx, "apply");
+            } catch (Throwable error) { log("cell destination preparation: " + error); }
+            finally { closeSurfaceObject(tx, "close"); }
+            return;
+        }
         if (slot.view != null) slot.view.setAlpha(1f);
         Object surface = getSurfaceField(slot.controller, "mSurfaceControl");
         if (surface == null || !Boolean.TRUE.equals(XposedHelpers.callMethod(surface, "isValid"))) return;
@@ -4885,7 +5952,7 @@ public final class MiStepHost {
             removeCellBackground(slot);
             return;
         }
-        if (wallpaperBackdrop != null) applyWallpaperBackdrops();
+        if (wallpaperBackdrop != null || clearWallpaperBackdrop != null) applyWallpaperBackdrops();
         if (root == null || slot.index <= SLOT_MAIN || slot.controller == null || slot.rect == null) {
             return;
         }
@@ -4987,13 +6054,24 @@ public final class MiStepHost {
         main.postDelayed(() -> {
             geometryRefreshQueued = false;
             refreshDisplayGeometry();
+            if (scene == SUSPENDED && resumeAfterTabletResize) {
+                resumeAfterTabletResize = false;
+                resumeSession();
+            }
         }, 120L);
     }
 
     private void refreshDisplayGeometry() {
-        // The exit handback walks the physical slot array. Park it before remapping.
-        if (root == null || displayManager == null
-                || (scene == SUSPENDING && DeviceProfile.isTablet(ctx))) return;
+        // 归还任务时保留原槽位。进场动画由原回调收尾，之后再重算几何。
+        if (root == null || displayManager == null || scene == SUSPENDING) return;
+        if (workspaceAnimator != null) {
+            scheduleDisplayGeometryRefresh();
+            return;
+        }
+        if (scene == RESUMING && transferBusy && DeviceProfile.isTablet(ctx)) {
+            scheduleDisplayGeometryRefresh();
+            return;
+        }
         if (cellMotion != null || promotion != null && promotion.nativeSwap) {
             int oldWidth = screenW;
             int oldHeight = screenH;
@@ -5011,6 +6089,8 @@ public final class MiStepHost {
                 if (cellMotion != null) log("unchanged display geometry retains real cell motion");
                 return;
             }
+            if (contentDrag != null) contentDrag.close();
+            if (portalSource != null) portalSource.close();
             if (cellMotion != null) {
                 cellMotion.finish();
                 scheduleDisplayGeometryRefresh();
@@ -5033,6 +6113,12 @@ public final class MiStepHost {
         int oldHeight = screenH;
         int oldRotation = displayRotation;
         readDisplayGeometry();
+        if (oldWidth != screenW || oldHeight != screenH || oldRotation != displayRotation) {
+            if (contentDrag != null) contentDrag.close();
+            if (portalSource != null) portalSource.close();
+            MiStepClipboard.get(ctx).close();
+        }
+        cancelAllSideLaunchPops();
         if(layout!=null && scene==ACTIVE && (oldWidth!=screenW || oldHeight!=screenH)) {
             screenW=oldWidth;screenH=oldHeight;displayRotation=oldRotation;
             log("display capacity change: return all real tasks before changing layout");
@@ -5057,15 +6143,11 @@ public final class MiStepHost {
                 || screenW <= 0 || screenH <= 0) return;
 
         boolean wasTabletLandscape = layout != null && layout.tabletLandscape;
+        resetWorkspaceCubeVisuals();
         layout = makeAdaptiveLayout(mainOnRight);
         CELL_SLOT_COUNT=1+layout.cellCount;
         mainOnRight=layout.mainOnRight;
         updateSideInputViewportBounds();
-        for(Slot saved:slots) if(saved.sideRow < 0 && saved.index>=CELL_SLOT_COUNT && saved.index!=SLOT_TOP
-                && saved.parked) {
-            log("layout capacity released system task="+saved.taskId);
-            clearSlot(saved);
-        }
         FrameLayout.LayoutParams topParams = new FrameLayout.LayoutParams(-1, layout.topStrip);
         if (topStripBacking != null) topStripBacking.setLayoutParams(topParams);
         if (topLiveClip != null) {
@@ -5089,17 +6171,10 @@ public final class MiStepHost {
             applyRect(slot);
             updateTouchRegion(slot);
             updateHint(slot);
-            View backing = i < SLOT_COUNT ? sideBackingViews[i] : null;
-            if (backing != null && i<CELL_SLOT_COUNT) {
-                int[] cell=layout.cellBounds(i-1);
-                FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
-                        layout.tabletLandscape?cell[2]-cell[0]:layout.sideWidth, sideSegmentHeight(i));
-                params.leftMargin = layout.tabletLandscape?cell[0]:layout.mainOnRight ? 0 : layout.mainWidth;
-                params.topMargin = sideSegmentTop(i);
-                backing.setLayoutParams(params);
-                backing.setVisibility(View.VISIBLE);
-            } else if(backing!=null) {
-                backing.setVisibility(View.GONE);
+            if (i < SLOT_TOP && sideBackingViews[i] != null) {
+                View backing = sideBackingViews[i];
+                if (i < CELL_SLOT_COUNT) backing.setLayoutParams(sideBackingParams(i));
+                backing.setVisibility(i < CELL_SLOT_COUNT ? View.VISIBLE : View.GONE);
             }
             if (slot.carrierTapView != null) {
                 FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
@@ -5204,6 +6279,8 @@ public final class MiStepHost {
     }
 
     private boolean retainWorkspaceForLock() {
+        // 桌面正在接回任务时，走普通退出的精确归还流程。
+        if (promotion != null && promotion.externalLaunch) return false;
         if (retainedForLock) {
             keyguardLocked = true;
             writeZoom(false);
@@ -5213,12 +6290,16 @@ public final class MiStepHost {
         if (root == null || (scene != ACTIVE && scene != RESUMING)) return false;
         keyguardLocked = true;
         retainedForLock = true;
+        cancelAllSideLaunchPops();
+        releaseSideScrollCancelled();
+        cancelMainSideSwitch();
         keyguardResumeIndex = scene == RESUMING && workspaceEntering ? 1 : -1;
         workspaceEntering = false;
         workspaceGeneration++;
         android.animation.ValueAnimator previous = workspaceAnimator;
         workspaceAnimator = null;
         if (previous != null) previous.cancel();
+        resetWorkspaceCubeVisuals();
         if (topBar != null) topBar.closeQuickAppPicker();
         MiStepClipboard.get(ctx).close();
         publishDesktopSideTasks();
@@ -5287,6 +6368,8 @@ public final class MiStepHost {
         retainedForLock = false;
         publishDesktopSideTasks();
         if (restore && root != null && (scene == ACTIVE || scene == RESUMING)) {
+            // 暖窗口由 WMS 在解锁事务中恢复几何。显示成功后立即续租，避免磁贴和输入继续读取锁屏态。
+            if (retainedWindowPrepared) writeZoom(true);
             final int resumeIndex = keyguardResumeIndex;
             keyguardResumeIndex = -1;
             setMirrorLayerVisible(true);
@@ -5323,36 +6406,91 @@ public final class MiStepHost {
     /** 只取桌面壁纸做高斯模糊底（不使用应用内容），供顶栏/侧栏格子的液态玻璃使用。 */
     private void loadWallpaperBackdrop() {
         if (wallpaperBackdropRequested) return;
-        if (wallpaperBackdrop != null && !wallpaperBackdrop.isRecycled()) {
+        if (!wallpaperBackdropStale && clearWallpaperBackdrop != null && !clearWallpaperBackdrop.isRecycled()) {
             applyWallpaperBackdrops();
             return;
         }
         if (screenW <= 0 || screenH <= 0) return;
         wallpaperBackdropRequested = true;
+        int generation = ++wallpaperGeneration;
+        int width = screenW, height = screenH;
         Thread loader = new Thread(() -> {
             Bitmap ready = null;
+            Bitmap sharp = null;
+            Bitmap soft = null;
             try {
-                ready = MiStepWarmup.wallpaper(ctx, screenW, screenH);
+                ready = MiStepWarmup.wallpaper(ctx, width, height);
             } catch (Throwable error) {
                 log("wallpaper blur failed: " + error);
             }
+            try {
+                sharp = HyperOsStyle.clearWallpaper(ctx, width, height);
+            } catch (Throwable error) {
+                log("clear wallpaper failed: " + error);
+            }
+            try {
+                soft = HyperOsStyle.softlyBlurredWallpaper(sharp);
+            } catch (Throwable error) {
+                log("strip wallpaper blur failed: " + error);
+            }
             final Bitmap bitmap = ready;
+            final Bitmap sharpBitmap = sharp;
+            final Bitmap softBitmap = soft;
             main.post(() -> {
+                if (generation != wallpaperGeneration) {
+                    if (bitmap != null) bitmap.recycle();
+                    if (sharpBitmap != null && sharpBitmap != bitmap) sharpBitmap.recycle();
+                    if (softBitmap != null) softBitmap.recycle();
+                    return;
+                }
                 wallpaperBackdropRequested = false;
-                if (bitmap == null || bitmap.isRecycled()) {
+                if ((bitmap == null || bitmap.isRecycled())
+                        && (sharpBitmap == null || sharpBitmap.isRecycled())) {
                     log("wallpaper blur unavailable");
                     return;
                 }
-                if (wallpaperBackdrop != null) {
-                    MiStepClipboard.get(ctx).close();
-                    wallpaperBackdrop.recycle();
-                }
+                Bitmap oldBlur = wallpaperBackdrop;
+                Bitmap oldSharp = clearWallpaperBackdrop;
+                Bitmap oldSoft = softWallpaperBackdrop;
+                if (oldBlur != null && oldBlur != bitmap) MiStepClipboard.get(ctx).close();
                 wallpaperBackdrop = bitmap;
-                log("wallpaper gaussian backdrop ready " + bitmap.getWidth() + "x" + bitmap.getHeight());
+                clearWallpaperBackdrop = sharpBitmap;
+                softWallpaperBackdrop = softBitmap;
+                wallpaperBackdropStale = false;
+                if (softBitmap != null)
+                    log("strip wallpaper soft backdrop ready " + softBitmap.getWidth() + "x" + softBitmap.getHeight());
+                if (bitmap != null && !bitmap.isRecycled())
+                    log("wallpaper gaussian backdrop ready " + bitmap.getWidth() + "x" + bitmap.getHeight());
                 applyWallpaperBackdrops();
+                if (oldBlur != null && oldBlur != bitmap) {
+                    MiStepLiquidGlass.releaseWallpaper(oldBlur);
+                    oldBlur.recycle();
+                }
+                if (oldSharp != null && oldSharp != sharpBitmap && oldSharp != oldBlur) {
+                    MiStepLiquidGlass.releaseWallpaper(oldSharp);
+                    oldSharp.recycle();
+                }
+                if (oldSoft != null && oldSoft != softBitmap) oldSoft.recycle();
             });
         }, "MiStepWallpaperBlur");
         loader.start();
+    }
+
+    /** Dock 运行中圆点：该应用是否正占着某块任务区。 */
+    private boolean quickAppRunning(QuickApp entry) {
+        if (entry == null || entry.component == null) return false;
+        String pkg = entry.component.getPackageName();
+        for (Slot slot : slots) {
+            if (slot == null || !slot.occupied || slot.parked || slot.pkg == null) continue;
+            if (pkg.equals(slot.pkg)) return true;
+        }
+        return false;
+    }
+
+    private Bitmap slotWallpaperBackdrop() {
+        if (wallpaperBackdrop != null && !wallpaperBackdrop.isRecycled()) return wallpaperBackdrop;
+        return softWallpaperBackdrop != null && !softWallpaperBackdrop.isRecycled()
+                ? softWallpaperBackdrop : null;
     }
 
     private void applyWallpaperBackdrops() {
@@ -5391,56 +6529,71 @@ public final class MiStepHost {
             }
         }
         updateWorkspaceBackdropVisibility();
-        if (wallpaperBackdrop == null || wallpaperBackdrop.isRecycled() || layout == null) return;
+        if (layout == null) return;
+        Bitmap clear = clearWallpaperBackdrop != null && !clearWallpaperBackdrop.isRecycled()
+                ? clearWallpaperBackdrop : null;
+        Bitmap slotBackdrop = slotWallpaperBackdrop();
+        Bitmap strip = softWallpaperBackdrop != null && !softWallpaperBackdrop.isRecycled()
+                ? softWallpaperBackdrop : slotBackdrop != null ? slotBackdrop : clear;
+        int tint = HyperOsStyle.topWallpaperTint(ctx);
         if (mainGapBacking != null) {
             int[] bounds = layout.mainGapBounds();
-            mainGapBacking.setBackground(new WallpaperCropDrawable(wallpaperBackdrop, screenW, screenH,
-                    bounds[0], bounds[1], HyperOsStyle.topWallpaperTint(ctx)));
+            mainGapBacking.setBackground(slotBackdrop == null ? null : new WallpaperCropDrawable(
+                    slotBackdrop, screenW, screenH, bounds[0], bounds[1], tint));
         }
         if (sideBackingViews[SLOT_TOP] != null) {
             int[] bounds = layout.interactiveBounds();
-            sideBackingViews[SLOT_TOP].setBackground(new WallpaperCropDrawable(wallpaperBackdrop, screenW, screenH,
-                    bounds[0], bounds[1], HyperOsStyle.topWallpaperTint(ctx)));
+            sideBackingViews[SLOT_TOP].setBackground(slotBackdrop == null ? null : new WallpaperCropDrawable(
+                    slotBackdrop, screenW, screenH, bounds[0], bounds[1], tint));
         }
-        if (topBar != null) topBar.setWallpaperBackdrop(wallpaperBackdrop, screenW, screenH);
-        if (topStripBacking != null) {
-            topStripBacking.setBackground(new WallpaperCropDrawable(wallpaperBackdrop, screenW, screenH,
-                    0, 0, HyperOsStyle.topWallpaperTint(ctx)));
+        Bitmap drop = clear != null ? clear : slotBackdrop;
+        if (topBar != null && drop != null) {
+            topBar.setWallpaperBackdrop(drop, strip, screenW, screenH);
+            if (MiStepLiquidGlass.tier() == LiquidGlassSpec.TIER_SHADER) {
+                // 仅 SHADER：控制面采样适度柔焦（σ≈4px）而非重度模糊图；清晰回退仍保底。
+                // WallpaperInk 的亮度已由上方 setWallpaperBackdrop(drop, ...) 决定，不随之下改。
+                Bitmap sample = softWallpaperBackdrop != null && !softWallpaperBackdrop.isRecycled()
+                        ? softWallpaperBackdrop
+                        : wallpaperBackdrop != null && !wallpaperBackdrop.isRecycled()
+                        ? wallpaperBackdrop : null;
+                if (sample != null) topBar.controlBackdrop().set(sample, screenW, screenH);
+            }
         }
-        Slot upper=slots[SLOT_TOP];
-        if(upper!=null && upper.hint!=null && !upper.occupied)
-            upper.hint.setBackground(new WallpaperCropDrawable(wallpaperBackdrop,screenW,screenH,
-                    topGeometry().left,topGeometry().top,HyperOsStyle.topWallpaperTint(ctx)));
-        int x = layout.mainOnRight ? 0 : layout.mainWidth;
+        if (topStripBacking != null && strip != null && !strip.isRecycled()) {
+            topStripBacking.setBackground(new WallpaperCropDrawable(strip, screenW, screenH,
+                    0, 0, tint));
+        }
+        Slot upper = slots[SLOT_TOP];
+        if (upper != null) refreshTopHintBackdrop(upper);
         for (int i = 1; i < CELL_SLOT_COUNT; i++) {
             View backing = sideBackingViews[i];
-            if (backing != null) backing.setBackground(new WallpaperCropDrawable(wallpaperBackdrop, screenW, screenH,
-                    layout.tabletLandscape?layout.cellBounds(i-1)[0]:x,
-                    sideSegmentTop(i), HyperOsStyle.topWallpaperTint(ctx)));
-        }
-        for (int i = 1; i < slots.length; i++) {
-            if (i == SLOT_TOP) continue;
-            Slot slot = slots[i];
-            if (slot != null && presentsSlot(slot)) refreshEmptyHintBackdrop(slot);
+            if (backing == null) continue;
+            int[] bounds = sideBackingBounds(i);
+            backing.setBackground(slotBackdrop == null ? null : new WallpaperCropDrawable(
+                    slotBackdrop, screenW, screenH, bounds[0], bounds[1], tint));
         }
         updateWorkspaceBackdropVisibility();
     }
 
-    /** Empty rows, including newly freed task owners, must match the wallpaper in the transition. */
-    private void refreshEmptyHintBackdrop(Slot slot) {
-        if (slot.hint == null || slot.rect == null || (slot.occupied && !slot.parked)
-                || wallpaperBackdrop == null || wallpaperBackdrop.isRecycled()) return;
+    /** The separate TOP face carries its own wallpaper during the toolbar roll. */
+    private void refreshTopHintBackdrop(Slot slot) {
+        if (slot.hint == null || slot.rect == null || (slot.occupied && !slot.parked)) return;
+        Bitmap blur = slotWallpaperBackdrop();
+        if (blur == null) {
+            if (slot.hint.getBackground() != null) slot.hint.setBackground(null);
+            return;
+        }
         int x = slot.rect[0], y = slot.rect[1];
         int tint = HyperOsStyle.topWallpaperTint(ctx);
         if (slot.hint.getBackground() instanceof WallpaperCropDrawable) {
             WallpaperCropDrawable current = (WallpaperCropDrawable) slot.hint.getBackground();
-            if (current.matchesWallpaper(wallpaperBackdrop, screenW, screenH, tint)) {
+            if (current.matchesWallpaper(blur, screenW, screenH, tint)) {
                 current.setScreenOrigin(x, y);
                 return;
             }
         }
         WallpaperCropDrawable backdrop = new WallpaperCropDrawable(
-                wallpaperBackdrop, screenW, screenH, x, y, tint);
+                blur, screenW, screenH, x, y, tint);
         if (layout != null && layout.tabletLandscape) backdrop.setMainHole(workspaceMainHole());
         slot.hint.setBackground(backdrop);
     }
@@ -5448,8 +6601,13 @@ public final class MiStepHost {
     /** Apply the same cold-entry gate to newly created and replaced backgrounds. */
     private void updateWorkspaceBackdropVisibility() {
         if (layout == null) return;
+        // 手机竖屏已挂底层物理壁纸并在两拍翻门动画中途时，跳过静态铺底改写，防止把主动收起的空格子面板刷亮。
+        if (WorkspaceEntryCubeGeometry.isCoupledCubeActive(layout.tabletLandscape, workspaceAlpha)
+                && workspaceBackdrop != null) return;
         // Wallpaper can arrive during a task handoff; do not rewrite its Surface alpha.
-        android.graphics.RectF hole = layout.tabletLandscape ? workspaceMainHole() : null;
+        boolean movingBackdrop = layout.tabletLandscape
+                || WorkspaceEntryCubeGeometry.isCoupledCubeActive(layout.tabletLandscape, workspaceAlpha);
+        android.graphics.RectF hole = movingBackdrop ? workspaceMainHole() : null;
         for (View backing : new View[]{topStripBacking,mainGapBacking})
             updateWorkspaceBacking(backing, hole);
         for (int i=1;i<SLOT_COUNT;i++) {
@@ -5482,10 +6640,8 @@ public final class MiStepHost {
                 @Override public void onReceive(Context context, Intent intent) {
                     log("wallpaper changed; reloading blur backdrop");
                     MiStepClipboard.get(ctx).close();
-                    if (wallpaperBackdrop != null) {
-                        wallpaperBackdrop.recycle();
-                        wallpaperBackdrop = null;
-                    }
+                    wallpaperGeneration++;
+                    wallpaperBackdropStale = true;
                     wallpaperBackdropRequested = false;
                     loadWallpaperBackdrop();
                 }
@@ -5774,6 +6930,16 @@ public final class MiStepHost {
                         request.sceneEpoch, request.bindingEpoch, request.pkg,
                         slot.taskId, slot.taskToken, sceneEpoch, slot.taskEpoch, slot.pkg)
                 || slot.windowMode != 1) return;
+        if (legacyTaskView(slot)) {
+            returnToSystem(slot, true, false, true, () -> {
+                clearSlot(slot);
+                finishPendingSuspend();
+            }, error -> {
+                log("legacy native launch handback failed: " + error);
+                finishPendingSuspend();
+            });
+            return;
+        }
         Promotion ticket = new Promotion(slot, slots);
         ticket.sceneEpoch = sceneEpoch;
         ticket.bindingEpoch = slot.taskEpoch;
@@ -5784,10 +6950,12 @@ public final class MiStepHost {
         slot.promoting = true;
         recycleBuffered(slot);
         MiStepClipboard.get(ctx).close();
-        statusBar.hideFor(ticket, () -> {
+        statusBar.hideFor(ticket, null);
+        // 状态栏可以先恢复，外部升主仍需要自己的超时回收。
+        main.postDelayed(() -> {
             if (promotion == ticket && !ticket.cancelled)
-                failPromotion(ticket, "external promotion status-bar lease expired");
-        });
+                failPromotion(ticket, "external promotion confirmation timed out");
+        }, SwapStatusBarLease.TIMEOUT_MS);
         if (!executeOnShell(() -> {
             try {
                 if (!externalPromotionCurrent(ticket)) return;
@@ -5816,7 +6984,11 @@ public final class MiStepHost {
         if (!executeOnShell(() -> {
             try {
                 if (!externalPromotionCurrent(ticket)) return;
-                Object shellTransitions = XposedHelpers.getObjectField(transitions, "mTransitions");
+                Object shellTransitions = transitions;
+                try {
+                    Object nested = XposedHelpers.getObjectField(transitions, "mTransitions");
+                    if (nested != null) shellTransitions = nested;
+                } catch (Throwable ignored) { }
                 // The exact target ROM queues this until pending transitions and all
                 // tracks are idle. Its finish observer runs before finishT.apply.
                 ShellCompat.call(shellTransitions, "runOnIdle", (Runnable) () ->
@@ -5924,27 +7096,217 @@ public final class MiStepHost {
     private void launchQuick(QuickApp entry) {
         if (entry == null || entry.component == null || scene != ACTIVE
                 || promotion != null || transferBusy) return;
-        for (Slot slot : slots) {
-            if (slot.index > SLOT_MAIN && sideTaskMatchesEntry(slot, currentUserId(), entry.component)) {
-                log("top shortcut promotes existing side task slot=" + slot.index);
-                onSlotTapped(slot.index);
-                return;
-            }
+        if (!workspaceOptions.quickAppOpenInSide) {
+            // 开关关闭：100% 保持原逻辑（先升已有副格任务，否则主屏启动）。
+            if (promoteRunningQuick(entry)) return;
+            launchQuickFallbackMain(quickLaunchIntent(entry), entry.label);
+            return;
         }
-        Intent launch = new Intent(Intent.ACTION_MAIN)
+        if (mainSideAnimating || quickLaunchRouting) return;
+        if (promoteRunningQuick(entry)) return;
+        final Intent launch = quickLaunchIntent(entry);
+        final long epoch = sceneEpoch;
+        quickLaunchRouting = true;
+        if (!executeOnShell(() -> {
+            LiveTask mainTask = null;
+            boolean probeFailed = false;
+            try {
+                mainTask = findMainTask();
+            } catch (Throwable error) {
+                probeFailed = true;
+                log("top shortcut main probe failed: " + error);
+            }
+            final LiveTask task = mainTask;
+            final boolean failed = probeFailed;
+            main.post(() -> resolveQuickLaunch(epoch, entry, launch, task, failed));
+        })) {
+            quickLaunchRouting = false;
+            launchQuickFallbackMain(launch, entry.label);
+        }
+    }
+
+    private Intent quickLaunchIntent(QuickApp entry) {
+        return new Intent(Intent.ACTION_MAIN)
                 .addCategory(Intent.CATEGORY_LAUNCHER)
                 .setComponent(entry.component)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                         | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+    }
+
+    private boolean promoteRunningQuick(QuickApp entry) {
+        for (Slot slot : slots) {
+            if (slot.index > SLOT_MAIN && sideTaskMatchesEntry(slot, currentUserId(), entry.component)) {
+                log("top shortcut promotes existing side task slot=" + slot.index);
+                onSlotTapped(slot.index);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void launchQuickFallbackMain(Intent launch, String label) {
         try {
             ctx.startActivity(launch);
-            log("top shortcut launch main " + entry.component.flattenToShortString());
+            log("top shortcut launch main " + (launch.getComponent() == null ? label
+                    : launch.getComponent().flattenToShortString()));
             scheduleMainCropClear(1400L);
         } catch (Throwable error) {
             log("top shortcut launch failed: " + error);
-            android.widget.Toast.makeText(ctx, "无法打开 " + entry.label,
+            android.widget.Toast.makeText(ctx, "无法打开 " + label,
                     android.widget.Toast.LENGTH_SHORT).show();
         }
+    }
+
+    /** 主线程：依据 Shell 查得的主屏状态决定是否落副格。 */
+    private void resolveQuickLaunch(long epoch, QuickApp entry, Intent launch, LiveTask mainTask,
+            boolean probeFailed) {
+        boolean keepRouting = false;
+        try {
+            if (scene != ACTIVE || sceneEpoch != epoch) return;
+            QuickAppLaunchPolicy.MainState state = probeFailed
+                    ? QuickAppLaunchPolicy.MainState.UNKNOWN
+                    : mainTask == null ? QuickAppLaunchPolicy.MainState.EMPTY
+                    : QuickAppLaunchPolicy.MainState.PRESENT;
+            boolean sameAsMain = state == QuickAppLaunchPolicy.MainState.PRESENT
+                    && entry.component.getPackageName() != null
+                    && entry.component.getPackageName().equals(mainTask.pkg);
+            Slot empty = state == QuickAppLaunchPolicy.MainState.PRESENT && !sameAsMain
+                    ? firstEmptyQuickSideSlot() : null;
+            if (state == QuickAppLaunchPolicy.MainState.PRESENT && !sameAsMain
+                    && sideScrolling && empty == null) {
+                // beta54（2B）：无限小窗不应回主屏；先申请尾部空副格并短等其创建，再平滑上滑+中心放大。
+                if (pendingSideView == null) appendSideRow();
+                keepRouting = awaitQuickAppendedSideSlot(entry, launch, epoch, 0);
+                return;
+            }
+            QuickAppLaunchPolicy.Action action = QuickAppLaunchPolicy.decide(true, false, false,
+                    state, sameAsMain, empty != null);
+            switch (action) {
+                case NOTICE_ALREADY_MAIN:
+                    log("top shortcut already in main: " + entry.component.flattenToShortString());
+                    android.widget.Toast.makeText(ctx, "该应用已在主区显示，请直接使用主区",
+                            android.widget.Toast.LENGTH_SHORT).show();
+                    break;
+                case LAUNCH_SIDE:
+                    if (empty == null) { launchQuickFallbackMain(launch, entry.label); break; }
+                    log("top shortcut launch side slot=" + empty.index + " "
+                            + entry.component.flattenToShortString());
+                    keepRouting = launchQuickIntoSideSlot(empty, launch, entry.label, epoch);
+                    break;
+                case FALLBACK_MAIN:
+                    log("top shortcut fallback to main: no empty side slot");
+                    launchQuickFallbackMain(launch, entry.label);
+                    break;
+                case LAUNCH_MAIN:
+                    if (probeFailed) log("top shortcut main probe failed; fallback to main launch");
+                    launchQuickFallbackMain(launch, entry.label);
+                    break;
+                default:
+                    launchQuickFallbackMain(launch, entry.label);
+                    break;
+            }
+        } finally {
+            if (!keepRouting) quickLaunchRouting = false;
+        }
+    }
+
+    /** 无限小窗按 sideOrder 取第一个可用空槽；固定格按 1..cellCount 取。 */
+    private Slot firstEmptyQuickSideSlot() {
+        if (sideScrolling && !sideOrder.isEmpty()) {
+            for (Slot slot : sideOrder) {
+                if (slot == null || slot.index <= SLOT_MAIN || slot.index == SLOT_TOP) continue;
+                if (!QuickAppLaunchPolicy.sideSlotUsable(slot.occupied, slot.parked,
+                        slot.launching, slot.promoting, slot.frozen, slot.view != null)) continue;
+                return slot;
+            }
+            return null;
+        }
+        int capacity = Math.min(layout.cellCount, slots.length - 1);
+        for (int i = 1; i <= capacity; i++) {
+            if (i == SLOT_TOP) continue;
+            Slot slot = slots[i];
+            if (slot == null) continue;
+            if (!QuickAppLaunchPolicy.sideSlotUsable(slot.occupied, slot.parked,
+                    slot.launching, slot.promoting, slot.frozen, slot.view != null)) continue;
+            return slot;
+        }
+        return null;
+    }
+
+    /**
+     * 返回 true 表示仍在等副格表面就绪（quickLaunchRouting 仍由本路径持有）。
+     * 视口外的空副格先滚入可见视口，再等 mSurfaceCreated 作为启动前提。
+     */
+    private boolean launchQuickIntoSideSlot(final Slot slot, final Intent launch, final String label,
+            final long epoch) {
+        if (slot == null || !isActive(slot)) return false;
+        if (slot.sideRow >= 0) {
+            int old = Math.round(sideOffset);
+            int target = QuickAppLaunchPolicy.targetScrollRow(old, slot.sideRow,
+                    layout.cellCount, maxSideOffset());
+            if (!sideRowInPlace(slot) || Math.abs(sideOffset - target) > 0.01f) {
+                // beta54：彻底去掉瞬间硬跳；复用既有 animateSideOffset 平滑滚入，再 commit + 等表面 + 中心放大。
+                cancelSideAnimator(); recycleSideVelocity(); sideArmed = sideCaptured = false;
+                sideScrollCancelled = () -> quickLaunchRouting = false;
+                log("quick side zoom scroll start from=" + old + " to=" + target
+                        + " row=" + slot.sideRow);
+                animateSideOffset(target, Math.min(320L, 210L + 40L * Math.abs(target - old)), () -> {
+                    if (scene != ACTIVE || sceneEpoch != epoch || !isActive(slot)) {
+                        quickLaunchRouting = false; return;
+                    }
+                    commitSideScrollPosition();
+                    log("quick side zoom scroll settled row=" + (int) sideOffset
+                            + " slot=" + slot.index);
+                    awaitQuickSideSurface(slot, launch, label, epoch, 0);
+                });
+                return true; // quickLaunchRouting 由本路径继续持有到 awaitQuickSideSurface 完成
+            }
+        }
+        return awaitQuickSideSurface(slot, launch, label, epoch, 0);
+    }
+
+    /** beta54（2B）：无限小窗尾部空槽尚未建好时的短等待（25ms×24≈600ms）。返回 true=仍在等。 */
+    private boolean awaitQuickAppendedSideSlot(final QuickApp entry, final Intent launch,
+            final long epoch, int attempt) {
+        if (scene != ACTIVE || sceneEpoch != epoch) { quickLaunchRouting = false; return false; }
+        Slot empty = firstEmptyQuickSideSlot();
+        if (empty != null) return launchQuickIntoSideSlot(empty, launch, entry.label, epoch);
+        if (attempt >= 24) {
+            quickLaunchRouting = false;
+            log("quick side append timeout; fallback to main launch");
+            launchQuickFallbackMain(launch, entry.label);
+            return false;
+        }
+        if (pendingSideView == null) appendSideRow();
+        main.postDelayed(() -> awaitQuickAppendedSideSlot(entry, launch, epoch, attempt + 1), 25L);
+        return true;
+    }
+
+    private boolean awaitQuickSideSurface(Slot slot, Intent launch, String label, long epoch,
+            int attempt) {
+        if (scene != ACTIVE || sceneEpoch != epoch || !isActive(slot)) {
+            quickLaunchRouting = false;
+            return false;
+        }
+        boolean created = false;
+        try {
+            created = Boolean.TRUE.equals(
+                    XposedHelpers.getObjectField(slot.controller, "mSurfaceCreated"));
+        } catch (Throwable unavailable) { created = false; }
+        if (QuickAppLaunchPolicy.sideSurfaceReady(slot.sideRow, slot.sideShown,
+                presentsSlot(slot), created)) {
+            quickLaunchRouting = false;
+            launchIntoSlot(slot.index, launch, label);
+            return false;
+        }
+        if (attempt >= 24) {
+            quickLaunchRouting = false;
+            log("top shortcut side surface timeout; fallback to main launch");
+            launchQuickFallbackMain(launch, label);
+            return false;
+        }
+        main.postDelayed(() -> awaitQuickSideSurface(slot, launch, label, epoch, attempt + 1), 25L);
+        return true;
     }
 
     private void openSettingsInMain() {
@@ -6021,7 +7383,7 @@ public final class MiStepHost {
     }
 
     private void createDragGhost() {
-        TextView ghost = new TextView(ctx);
+        TextView ghost = new CapsuleLabel(ctx, 18f, 6f);
         ghost.setText("当前应用");
         ghost.setTextColor(HyperOsStyle.textPrimary(ctx));
         ghost.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 14f);
@@ -6047,23 +7409,27 @@ public final class MiStepHost {
         LiveSwapVisualLease.writeAlpha(slot.hint, 1f);
     }
 
-    /** 侧栏第 slotIndex 格的分段底板 top（与相邻格共享边界，保证列无缝）。 */
-    private int sideSegmentTop(int slotIndex) {
-        if(layout!=null && layout.tabletLandscape)return layout.cellBounds(slotIndex-1)[1];
-        if (slotIndex <= 1 || layout == null) return layout == null ? 0 : layout.topStrip;
-        int[] previous = layout.cellBounds(slotIndex - 2);
-        return previous[3];
+    /** 将连续的壁纸底按转场租约分段，格缝也使用同一张壁纸。 */
+    private int[] sideBackingBounds(int slotIndex) {
+        if (layout.tabletLandscape) {
+            int left = layout.cellBounds(slotIndex - 1)[0];
+            int right = slotIndex < layout.cellCount ? layout.cellBounds(slotIndex)[0] : layout.width;
+            return new int[]{left, layout.toolHeight, right, layout.topStrip};
+        }
+        int left = layout.mainOnRight ? 0 : layout.mainWidth;
+        int top = slotIndex == 1 ? layout.topStrip : layout.cellBounds(slotIndex - 2)[3];
+        int bottom = slotIndex == layout.cellCount
+                ? layout.height : layout.cellBounds(slotIndex - 1)[3];
+        return new int[]{left, top, left + layout.sideWidth, bottom};
     }
 
-    /** 侧栏第 slotIndex 格的分段底板高度。 */
-    private int sideSegmentHeight(int slotIndex) {
-        if (layout == null) return 1;
-        if(layout.tabletLandscape) {
-            int[] b=layout.cellBounds(slotIndex-1);return b[3]-b[1];
-        }
-        int top = sideSegmentTop(slotIndex);
-        int bottom = slotIndex >= CELL_SLOT_COUNT - 1 ? screenH : layout.cellBounds(slotIndex - 1)[3];
-        return Math.max(1, bottom - top);
+    private FrameLayout.LayoutParams sideBackingParams(int slotIndex) {
+        int[] bounds = sideBackingBounds(slotIndex);
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                bounds[2] - bounds[0], bounds[3] - bounds[1]);
+        params.leftMargin = bounds[0];
+        params.topMargin = bounds[1];
+        return params;
     }
 
     private Slot slotAtPoint(float x, float y) {
@@ -6075,6 +7441,195 @@ public final class MiStepHost {
                     && y >= slot.rect[1] && y < slot.rect[3]) return slot;
         }
         return null;
+    }
+
+    private boolean canReceiveContentDrag() {
+        return workspaceOptions.crossAppDrag && root != null && root.isShown() && zoomed
+                && scene == ACTIVE && screenOn && !keyguardLocked && !suspendRequested;
+    }
+
+    static void observeContentTouch(MotionEvent event) {
+        MiStepHost host = sInstance;
+        if (host == null || !host.canReceiveContentDrag()) return;
+        if (host.contentDrag != null) host.contentDrag.observePointer(event);
+        if (host.portalSource == null) {
+            if (event.getActionMasked() != MotionEvent.ACTION_DOWN) return;
+            host.portalSource = new MiStepPortalSource(host.ctx, host.main, host::portalMain);
+        }
+        host.portalSource.observe(event);
+    }
+
+    private MiStepPortalSource.Main portalMain() {
+        if (!canReceiveContentDrag() || !canMoveSideRows() || layout == null
+                || topTransition != null || swapPreview != null) return null;
+        try {
+            Rect bounds = contentMainBounds(layout);
+            if (bounds.isEmpty() || bounds.left < 0 || bounds.top < 0
+                    || bounds.right > screenW || bounds.bottom > screenH) return null;
+            LiveTask task = findMainTask();
+            if (task == null || task.pkg == null || !supportsTaskUser(task.userId)) return null;
+            return new MiStepPortalSource.Main(task.pkg, task.id, task.userId, sceneEpoch,
+                    displayRotation, bounds, DeviceProfile.statusBarHeightPx(ctx), layout.mainScale);
+        } catch (Exception unavailable) {
+            return null;
+        }
+    }
+
+    private void publishDragSourceUser() {
+        int user = canReceiveContentDrag() ? currentUserId() : -1;
+        if (user == lastDragSourceUser) return;
+        if (user >= 0) {
+            if (portalSource == null) portalSource = new MiStepPortalSource(ctx, main, this::portalMain);
+            portalSource.register();
+        }
+        try {
+            if (android.provider.Settings.Global.putInt(ctx.getContentResolver(),
+                    MiStepAppContentSource.ACTIVE_USER_SETTING, user)) lastDragSourceUser = user;
+        } catch (RuntimeException unavailable) {
+            log("drag source setting unavailable");
+        }
+    }
+
+    /** 顶部被置顶横窗占用时，分享栏改用独立 2017 层窗口，避免被任务层遮住。 */
+    /** 拖拽提示直接显示在顶栏标题上；没有顶栏时忽略。 */
+    private void showDragHint(String text) {
+        MiStepTopBar bar = topBar;
+        if (bar != null) bar.setDragHint(text);
+    }
+
+    private boolean separateShareRail() {
+        return topFace && layout != null && !layout.tabletLandscape;
+    }
+
+    /** 主动框选主窗：只在用户点击/长按时截一次主区，仅用于拖拽与识字，不参与任何窗口兜底。 */
+    private void openCrop() {
+        if (scene != ACTIVE || layout == null || root == null || keyguardLocked) return;
+        Rect region = cropRegion();
+        if (region == null || region.isEmpty()) return;
+        MiStepCropPanel.open(ctx, region, null);
+    }
+
+    private Rect cropRegion() {
+        if (layout == null) return null;
+        Rect bounds = contentMainBounds(layout);
+        int top = Math.max(bounds.top, DeviceProfile.statusBarHeightPx(ctx));
+        return new Rect(bounds.left, top, bounds.right, bounds.bottom);
+    }
+
+    private Rect contentShareRailBounds() {
+        if (layout == null || root == null || root.getWidth() == 0 || layout.topStrip == 0) return null;
+        if (!layout.tabletLandscape && topBar != null) {
+            View rail = topBar.quickRailView();
+            if (rail != null && rail.getWidth() > 0 && rail.getHeight() >= dp(32)) {
+                return new Rect(rail.getLeft(), rail.getTop(), rail.getRight(), rail.getBottom());
+            }
+        }
+        // 平板横屏的四格占满顶栏带，分享栏必须避让到工具条带，避免压住副格落点。
+        int[] area = layout.shareRailBounds(dp(56));
+        return new Rect(0, area[1], root.getWidth(), area[3]);
+    }
+
+    private int dragTargetUser(Slot slot) {
+        if (slot == null || !slot.occupied || slot.parked || slot.frozen
+                || slot.controller == null || slot.taskToken == null) return -1;
+        try {
+            if (!controllerOwns(slot, slot.taskId, slot.taskToken)) return -1;
+            Object info = XposedHelpers.getObjectField(slot.controller, "mTaskInfo");
+            int taskUser = XposedHelpers.getIntField(info, "userId");
+            return supportsTaskUser(taskUser) ? taskUser : -1;
+        } catch (Throwable unavailable) {
+            return -1;
+        }
+    }
+
+    private MiStepDragTarget contentDragTarget(float x, float y, String sourcePackage) {
+        if (!canReceiveContentDrag() || !canMoveSideRows() || sideArmed || sideCaptured
+                || isSideMotionRunning() || promotion != null || swapPreview != null
+                || topTransition != null) return null;
+        Slot slot = slotAtPoint(x, y);
+        boolean direct = false;
+        if (slot == null && layout.tabletLandscape) {
+            // 平板横屏的 TOP 独立竖窗是已可见的真实任务，可直接作为跨应用拖拽目标。
+            slot = tabletTopDragSlot(x, y);
+            direct = slot != null;
+        }
+        if (slot == null || slot.launching || slot.closing || slot.promoting || slot.carrier
+                || slot.nativeReleasePending || !slot.taskVisible || slot.windowMode != 6)
+            return null;
+        int targetUser = dragTargetUser(slot);
+        if (targetUser < 0) return null;
+        int[] rect = slot.rect;
+        Rect rendered = new Rect(rect[0], rect[1], rect[2], rect[3]);
+        Rect visible = new Rect(rendered);
+        if (direct) {
+            if (!visible.intersect(0, 0, screenW, screenH)) return null;
+        } else if (!clipToSideViewport(visible)) return null;
+        android.os.IBinder token = (android.os.IBinder) XposedHelpers.callMethod(slot.taskToken, "asBinder");
+        MiStepDragTarget target = new MiStepDragTarget(token, slot.taskId, targetUser, sceneEpoch, slot.taskEpoch,
+                displayRotation, rendered, visible, false);
+        return direct ? target.direct(rendered) : target;
+    }
+
+    /** 平板横屏下命中的可见 TOP 竖窗；其它形态返回 null。 */
+    private Slot tabletTopDragSlot(float x, float y) {
+        if (layout == null || !layout.tabletLandscape) return null;
+        Slot upper = slots[SLOT_TOP];
+        if (upper == null) return null;
+        if (!TabletTopDragPolicy.accepts(layout.tabletLandscape, upper.occupied, upper.parked,
+                upper.frozen, upper.carrier, upper.closing, upper.promoting, upper.launching,
+                upper.nativeReleasePending, upper.taskVisible, upper.windowMode,
+                upper.controller != null, upper.taskToken != null)) return null;
+        return TabletTopDragPolicy.contains(upper.rect, x, y) ? upper : null;
+    }
+
+    private Rect promoteContentDragTarget(MiStepDragTarget target) {
+        for (Slot slot : slots) {
+            if (slot.taskId == target.taskId() && slot.taskEpoch == target.binding()) {
+                MiStepLayout predicted = makeAdaptiveLayout(layout.tabletLandscape
+                        ? layout.mainOnRight : workspaceOptions.mainOnRightAfterSwap(layout.mainOnRight));
+                swapWithMain(slot.index);
+                if (promotion != null && promotion.taskId == target.taskId())
+                    return contentMainBounds(predicted);
+                break;
+            }
+        }
+        return null;
+    }
+
+    private boolean isCurrentDragRecipient(MiStepDragTarget target, String pkg) {
+        if (!canReceiveContentDrag() || !supportsTaskUser(target.user())
+                || target.scene() != sceneEpoch || target.rotation() != displayRotation) return false;
+        try {
+            if (target.main()) {
+                LiveTask task = findMainTask();
+                return task != null && task.id == target.taskId() && pkg.equals(task.pkg)
+                        && target.task().equals(XposedHelpers.callMethod(task.token, "asBinder"));
+            }
+            MiStepDragTarget current = contentDragTarget(target.visible().exactCenterX(),
+                    target.visible().exactCenterY(), null);
+            if (!target.equals(current)) return false;
+            for (Slot slot : slots) {
+                if (slot.taskId == target.taskId() && slot.taskEpoch == target.binding())
+                    return pkg.equals(slot.pkg);
+            }
+        } catch (Exception unavailable) {
+            return false;
+        }
+        return false;
+    }
+
+    private static Rect contentMainBounds(MiStepLayout geometry) {
+        return new Rect(geometry.mainOffsetX, geometry.mainOffsetY,
+                geometry.mainOffsetX + geometry.mainDispWidth,
+                geometry.mainOffsetY + geometry.mainDispHeight);
+    }
+
+    private void confirmContentDragPromotion(Promotion ticket) {
+        if (contentDrag == null || layout == null) return;
+        Rect bounds = contentMainBounds(layout);
+        if (bounds.left >= 0 && bounds.top >= 0 && bounds.right <= screenW && bounds.bottom <= screenH)
+            contentDrag.promotionReady(ticket.taskId, ticket.sceneEpoch, ticket.bindingEpoch,
+                    displayRotation, bounds);
     }
 
     private int dp(float value) {
@@ -6117,6 +7672,7 @@ public final class MiStepHost {
                 if (isSideMotionRunning()) {
                     if (!sideCompacting && !sideDesktopRevealing) cancelSideAnimator();
                     sideCaptured = true;
+                    cancelAllSideLaunchPops();
                 }
                 sideVelocity.addMovement(event);
             }
@@ -6165,6 +7721,7 @@ public final class MiStepHost {
                 return false;
             }
             sideCaptured = true;
+            cancelAllSideLaunchPops();
             sideLastPosition = (horizontal ? sideDownX : sideDownY) + Math.copySign(slop, along);
         }
         setSideOffset(sideOffset + (sideLastPosition - position) / sidePitch());
@@ -6196,7 +7753,17 @@ public final class MiStepHost {
         layoutSideViewport(false);
     }
 
+    private Runnable sideScrollCancelled;
+
+    /** beta55（任务3）：取消滚动动画时安全释放快捷栏路由，防止 quickLaunchRouting 永久卡死。 */
+    private void releaseSideScrollCancelled() {
+        Runnable onCancel = sideScrollCancelled;
+        sideScrollCancelled = null;
+        if (onCancel != null) onCancel.run();
+    }
+
     private void cancelSideAnimator() {
+        boolean wasCompacting = sideCompacting;
         android.animation.ValueAnimator animator = sideScrollAnimator;
         sideScrollAnimator = null;
         if (animator != null) animator.cancel();
@@ -6207,10 +7774,12 @@ public final class MiStepHost {
         }
         sideCompacting = false;
         sideCompactionShift.clear();
+        if (wasCompacting) completeSideCompactionBackdrop(root);
         if (sideDesktopRevealing) {
             sideDesktopRevealing = false;
             ++sideRevealGeneration;
         }
+        releaseSideScrollCancelled();
     }
 
     private boolean isSideMotionRunning() {
@@ -6268,6 +7837,7 @@ public final class MiStepHost {
 
     private void animateSideOffset(int target, long duration, Runnable done) {
         if (sideOffset == target || !android.animation.ValueAnimator.areAnimatorsEnabled()) {
+            sideScrollCancelled = null;
             setSideOffset(target);
             done.run();
             return;
@@ -6284,6 +7854,7 @@ public final class MiStepHost {
             @Override public void onAnimationEnd(android.animation.Animator animation) {
                 if (sideScrollAnimator != animator) return;
                 sideScrollAnimator = null;
+                sideScrollCancelled = null;
                 done.run();
             }
         });
@@ -6392,15 +7963,15 @@ public final class MiStepHost {
         } else {
             for (int i = sideAttached.size() - 1; i >= 0; i--) {
                 Slot slot = sideAttached.get(i);
-                if (!nearSideViewport(slot.sideRow, sideOffset)) {
+                if (!nearSideViewport(slot.sideRow, sideOffset) && !keepsOffscreenSideAlive(slot)) {
                     sideAttached.remove(i);
                     applySideRow(slot, sideOffset, false);
                 }
             }
-            int start = (int) Math.floor(sideOffset);
-            int first = Math.max(0, start - 2);
-            int end = Math.min(sideOrder.size(), start + layout.cellCount + 3);
-            for (int i = first; i < end; i++) applySideRow(sideOrder.get(i), sideOffset, true);
+            for (Slot slot : sideOrder) {
+                if (nearSideViewport(slot.sideRow, sideOffset) || keepsOffscreenSideAlive(slot))
+                    applySideRow(slot, sideOffset, true);
+            }
         }
         root.invalidate();
     }
@@ -6467,6 +8038,11 @@ public final class MiStepHost {
     private void stageSideViewport(Object tx, Object host, Rect crop) {
         XposedHelpers.callMethod(tx, "reparent", sideViewport, host);
         XposedHelpers.callMethod(tx, "setLayer", sideViewport, -2);
+        if (!WorkspaceEntryCubeGeometry.isCoupledCubeActive(
+                layout != null && layout.tabletLandscape, workspaceAlpha)) {
+            XposedHelpers.callMethod(tx, "setPosition", sideViewport, 0f, 0f);
+            XposedHelpers.callMethod(tx, "setMatrix", sideViewport, 1f, 0f, 0f, 1f);
+        }
         XposedHelpers.callMethod(tx, "setWindowCrop", sideViewport, crop);
         if (retainedResumeStaging()) XposedHelpers.callMethod(tx, "setAlpha", sideViewport, 0f);
         XposedHelpers.callMethod(tx, "show", sideViewport);
@@ -6526,13 +8102,20 @@ public final class MiStepHost {
                 layout.sideViewportRight, layout.sideViewportBottom);
     }
 
+    private boolean keepsOffscreenSideAlive(Slot slot) {
+        return slot != null && SideViewportKeepAlivePolicy.keepsOffscreenAlive(sideScrolling,
+                slot.sideRow, slot.occupied, slot.launching, slot.promoting, slot.parked);
+    }
+
     private void applySideRow(Slot slot, float offset, boolean scrolling) {
         Float shiftFrom = sideCompacting ? sideCompactionShift.get(slot) : null;
         if (shiftFrom != null) offset -= shiftFrom * (1f - sideCompactionProgress);
         int row = slot.sideRow - (int) Math.floor(offset);
         int[] rect = layout.sideScrollBounds(slot.sideRow, offset);
-        boolean near = scrolling ? nearSideViewport(slot.sideRow, offset)
-                : row >= 0 && row < layout.cellCount && !sideScrolling;
+        boolean nearViewport = scrolling && nearSideViewport(slot.sideRow, offset);
+        boolean fixedVisible = row >= 0 && row < layout.cellCount;
+        boolean near = SideViewportKeepAlivePolicy.keepPrepared(scrolling, sideScrolling,
+                slot.occupied, slot.launching, slot.promoting, slot.parked, nearViewport, fixedVisible);
         Rect crop = new Rect(rect[0], rect[1], rect[2], rect[3]);
         boolean shown = near && clipToSideViewport(crop);
         boolean changed = shown != slot.sideShown;
@@ -6556,7 +8139,6 @@ public final class MiStepHost {
             if (slot.view.getVisibility() != visibility) slot.view.setVisibility(visibility);
         }
         if (changed || preparationChanged) updateHint(slot);
-        else if (shown) refreshEmptyHintBackdrop(slot);
         if (preparing && slot.occupied) reapplyScale(slot);
         if (preparing && slot.occupied && !slot.taskVisible) {
             slot.visibilityRepair.reset();
@@ -6592,6 +8174,15 @@ public final class MiStepHost {
         final float previousOffset = sideOffset;
         final int requestedRow = Math.round(wasScrolling ? previousOffset : savedSideOffset);
         final Slot anchor = sideOrder.get(Math.min(sideOrder.size() - 1, requestedRow));
+        java.util.List<Rect> oldHintRects = new java.util.ArrayList<>();
+        for (Slot s : slots) {
+            if (s.index <= SLOT_MAIN || s.occupied || s.sideRow < 0
+                    || !nearSideViewport(s.sideRow, previousOffset)) continue;
+            Rect r = new Rect();
+            int[] b = layout.sideScrollBounds(s.sideRow, previousOffset);
+            r.set(b[0], b[1], b[2], b[3]);
+            if (Rect.intersects(r, sideViewportBounds()) && !r.isEmpty()) oldHintRects.add(r);
+        }
         // Once created, these rows keep their TaskViews across the toggle. Fixed
         // mode compacts the current physical cells and keeps the other rows parked.
         final int rowCount = enabled ? sideOrder.size() : layout.cellCount;
@@ -6616,8 +8207,19 @@ public final class MiStepHost {
             }
         }
         mapSideSlots((int) sideOffset);
-        if (!sideCompactionShift.isEmpty()) animateSideCompaction();
-        else layoutSideViewport(true);
+        if (!sideCompactionShift.isEmpty()) {
+            java.util.List<Rect> union = new java.util.ArrayList<>(oldHintRects);
+            for (Slot s : slots) {
+                if (s.index <= SLOT_MAIN || s.occupied || s.sideRow < 0
+                        || !nearSideViewport(s.sideRow, sideOffset)) continue;
+                Rect r = new Rect();
+                int[] b = layout.sideScrollBounds(s.sideRow, sideOffset);
+                r.set(b[0], b[1], b[2], b[3]);
+                if (Rect.intersects(r, sideViewportBounds()) && !r.isEmpty() && !union.contains(r)) union.add(r);
+            }
+            if (sideCompactionHintRects.isEmpty()) sideCompactionHintRects.addAll(union);
+            animateSideCompaction();
+        } else layoutSideViewport(true);
         Slot last = sideOrder.get(sideOrder.size() - 1);
         if (enabled && last.occupied) appendSideRow();
         return true;
@@ -6625,10 +8227,12 @@ public final class MiStepHost {
 
     /** Keep each original SurfaceView in motion while its row fills the gap. */
     private void animateSideCompaction() {
+        cancelAllSideLaunchPops();
         final FrameLayout host = root;
         final long epoch = sceneEpoch;
         sideCompacting = true;
         sideCompactionProgress = 0f;
+        beginSideCompactionBackdrop(host);
         for (Slot row : sideOrder) {
             applySideRow(row, sideOffset, sideScrolling);
             if (!row.occupied) updateHint(row);
@@ -6652,6 +8256,69 @@ public final class MiStepHost {
         });
         log("side compaction start moving=" + sideCompactionShift.size());
         animation.start();
+    }
+
+    /** Host 底层 '+' 保护：只在真实 TaskView 之下，随补位动画起止同帧挂载/释放。 */
+    private void beginSideCompactionBackdrop(FrameLayout host) {
+        if (sideCompactionBackdrop != null || !sideCompactionLeases.isEmpty()
+                || host == null || wallpaperBackdrop == null || wallpaperBackdrop.isRecycled()
+                || layout == null || sideCompactionHintRects.isEmpty() || !ensureSideViewport()) return;
+        try {
+            // 与 animateCellMoves 一致：底板裁切覆盖 [mainWidth..width] 含 6px 主副缝，
+            // 避免补位 240ms 期间侧格 backing 被托管隐藏后，缝隙透出未模糊桌面。
+            Rect strip = liveSideStrip(layout);
+            sideCompactionBackdrop = MiStepLiveBackdrop.create(liveHostRootSurface(), wallpaperBackdrop,
+                    screenW, screenH, strip, strip,
+                    this::drawSideCompactionHints, MiStepHost::log);
+        } catch (Throwable error) {
+            log("side compaction live backdrop skipped: " + error);
+            sideCompactionBackdrop = null;
+            return;
+        }
+        for (int i = 1; i < CELL_SLOT_COUNT; i++) {
+            if (i >= slots.length) break;
+            sideCompactionLeases.add(new LiveSwapVisualLease(sideBackingViews[i], slots[i].hint));
+        }
+    }
+
+    private void drawSideCompactionHints(android.graphics.Canvas canvas) {
+        canvas.drawColor(HyperOsStyle.topWallpaperTint(ctx));
+        if (wallpaperBackdrop == null || layout == null) return;
+        int outer = canvas.save();
+        try {
+            canvas.scale((float) wallpaperBackdrop.getWidth() / layout.width,
+                    (float) wallpaperBackdrop.getHeight() / layout.height);
+            android.graphics.Paint plus = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            int color = HyperOsStyle.textSecondary(ctx);
+            Rect viewport = sideViewportBounds();
+            int vp = canvas.save();
+            canvas.clipRect(viewport);
+            try {
+            for (Rect r : sideCompactionHintRects) {
+                int saved = canvas.save();
+                try {
+                    // 原始完整格子坐标绘制，仅由外层 viewport 裁剪，避免半截空格的 '+' 偏心。
+                    canvas.clipRect(r);
+                    canvas.translate(r.left, r.top);
+                    drawEmptyCellPlus(canvas, r.width(), r.height(), color, plus);
+                } finally { canvas.restoreToCount(saved); }
+            }
+            } finally { canvas.restoreToCount(vp); }
+        } finally { canvas.restoreToCount(outer); }
+    }
+
+    private void completeSideCompactionBackdrop(FrameLayout host) {
+        boolean had = sideCompactionBackdrop != null || !sideCompactionLeases.isEmpty();
+        for (LiveSwapVisualLease lease : sideCompactionLeases) lease.restore();
+        sideCompactionLeases.clear();
+        MiStepLiveBackdrop retiring = sideCompactionBackdrop;
+        sideCompactionBackdrop = null;
+        if (had) {
+            // 与 '+' 可见性恢复同一主线程帧：先释放托管，再让旧的 Host draw 删底层。
+            for (Slot slot : slots) if (slot.index > SLOT_MAIN) updateHint(slot);
+            if (retiring != null) retiring.closeAfterFrame(host);
+        }
+        sideCompactionHintRects.clear();
     }
 
     private void appendSideRow() {
@@ -6779,6 +8446,19 @@ public final class MiStepHost {
         ensureCellBackground(slot);
     }
 
+    private void moveMainFromHeader(boolean right) {
+        if (scene != ACTIVE || !zoomed || !screenOn || keyguardLocked || workspaceEntering
+                || root == null || layout == null || mainOnRight == right
+                || promotion != null || transferBusy || liveSwapInputBlocked || swapPreview != null
+                || cellMovePreview != null || cellMotion != null || sideDismiss != null
+                || mainSideAnimating
+                || sideCompacting || carrierSlotIndex >= 0 || topTransition != null
+                || topSelectionPending || (topFace && !layout.tabletLandscape)
+                || (topRoll != null && topRoll.rolling())) return;
+        if (sideArmed || sideCaptured || isSideMotionRunning()) finishSideScroll();
+        setMainSide(right);
+    }
+
     /**
      * Exchange the whole main/side orientation. The official layout keeps the two
      * windows anchored to opposite edges, so the shrinking and growing panes share a
@@ -6786,6 +8466,15 @@ public final class MiStepHost {
      */
     private void setMainSide(boolean right) {
         if (layout != null && mainOnRight == right) return;
+        if (root != null && layout != null && !layout.tabletLandscape && scene == ACTIVE
+                && !workspaceEntering && !mainSideAnimating
+                && android.animation.ValueAnimator.areAnimatorsEnabled()
+                && promotion == null && !transferBusy && cellMotion == null && !sideCompacting
+                && sideDismiss == null && carrierSlotIndex < 0 && topTransition == null
+                && !topSelectionPending && !(topFace && !layout.tabletLandscape)) {
+            animateMainSide(right);
+            return;
+        }
         try {
             applyMainLayout(makeAdaptiveLayout(right));
             // Reopening from the opposite corner prepares Host geometry first.
@@ -6795,6 +8484,273 @@ public final class MiStepHost {
         } catch (Throwable error) {
             log("main side switch failed: " + error);
         }
+    }
+
+    /** 顶栏 ←/→：280ms 真实主屏横移 + 副格横穿 + 顶栏同拍镜像 + 物理壁纸底层。 */
+    private void animateMainSide(boolean right) {
+        if (mainSideAnimating || root == null || layout == null) return;
+        cancelAllSideLaunchPops();
+        final MiStepLayout oldLayout = layout;
+        final MiStepLayout target;
+        try {
+            target = makeAdaptiveLayout(right);
+        } catch (Throwable error) {
+            log("main side switch layout unavailable: " + error);
+            setMainSideInstant(right);
+            return;
+        }
+        final Object animOwner = new Object();
+        mainSideAnimOwner = animOwner;
+        final boolean[] finished = {false};
+        final java.util.List<Slot> moving = new java.util.ArrayList<>();
+        final java.util.List<Float> baseX = new java.util.ArrayList<>();
+        // 与副格实际平移 target.cellX - oldLayout.cellX 完全一致（含 6px 缝），不再用 liveSideStrip 的左缘。
+        final float viewportDx = target.sideViewportLeft - oldLayout.sideViewportLeft;
+        final Rect startViewportCrop = sideViewportCrop.isEmpty() ? null : new Rect(sideViewportCrop);
+        for (int i = 1; i < slots.length; i++) {
+            if (i == SLOT_TOP) continue;
+            Slot slot = slots[i];
+            if (slot == null || !slot.occupied || slot.parked || !canRender(slot) || slot.view == null) continue;
+            if (!presentsSlot(slot)) continue;
+            float from = slot.rect == null ? 0f : slot.rect[0];
+            float to = sideCellLeft(target, slot);
+            if (Math.abs(to - from) < 0.5f) continue;
+            moving.add(slot);
+            baseX.add(slot.view.getTranslationX());
+        }
+        if (!setLiveSwapInputBlocked(true)) {
+            setMainSideInstant(right);
+            return;
+        }
+        mainSideAnimating = true;
+        mainSideMoving.clear();
+        mainSideBaseX.clear();
+        mainSideMoving.addAll(moving);
+        mainSideBaseX.addAll(baseX);
+        MiStepWorkspaceBackdrop.acquire(ctx, main, root.getWindowToken(), wallpaperBackdrop,
+                screenW, screenH, canvas -> drawMainSideSwitchHints(canvas, oldLayout, target),
+                backdrop -> {
+                    if (!mainSideAnimating || scene != ACTIVE || root == null || layout != oldLayout
+                            || backdrop == null) {
+                        if (backdrop != null) backdrop.close();
+                        if (mainSideAnimating) finishMainSideSwitch(animOwner, oldLayout, right, false, moving, baseX, viewportDx, startViewportCrop, finished);
+                        return;
+                    }
+                    mainSideBackdrop = backdrop;
+                    // 物理壁纸底层已 show() 挂载后再无缝接管：此刻才托管旧侧 hint 与侧格 backing。
+                    for (int i = 1; i < slots.length; i++) {
+                        if (i == SLOT_TOP) continue;
+                        Slot slot = slots[i];
+                        if (slot == null || !presentsSlot(slot)) continue;
+                        View hint = slot.hint;
+                        View backing = i < sideBackingViews.length ? sideBackingViews[i] : null;
+                        if (hint == null && backing == null) continue;
+                        mainSideLeases.add(new LiveSwapVisualLease(backing, hint));
+                    }
+                    startMainSideSwitch(animOwner, oldLayout, target, right, moving, baseX, viewportDx, startViewportCrop, finished);
+                }, MiStepHost::log);
+    }
+
+    private float sideCellLeft(MiStepLayout target, Slot slot) {
+        if (slot.sideRow >= 0)
+            return target.sideScrollBounds(slot.sideRow, sideScrolling ? sideOffset : 0f)[0];
+        return target.cellBounds(slot.index - 1)[0];
+    }
+
+    /**
+     * 物理壁纸底层预画：先铺与静止态 sideBackingViews 相同的雾面底色，
+     * 再把旧侧与目标侧可见空副格的 '+' 各自裁切到自己的 liveSideStrip 预画。
+     * 起手交接时旧 '+' 纹丝不动，主屏滑过自然盖住旧 '+', 滑开自然露出新 '+'。
+     */
+    private void drawMainSideSwitchHints(android.graphics.Canvas canvas, MiStepLayout oldLayout,
+            MiStepLayout target) {
+        canvas.drawColor(HyperOsStyle.topWallpaperTint(ctx));
+        if (wallpaperBackdrop == null || target == null) return;
+        int outer = canvas.save();
+        try {
+            canvas.scale((float) wallpaperBackdrop.getWidth() / target.width,
+                    (float) wallpaperBackdrop.getHeight() / target.height);
+            int color = HyperOsStyle.textSecondary(ctx);
+            android.graphics.Paint plus = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            if (oldLayout != null) drawMainSideSwitchHintsOnSide(canvas, oldLayout, color, plus, true);
+            drawMainSideSwitchHintsOnSide(canvas, target, color, plus, false);
+        } finally { canvas.restoreToCount(outer); }
+    }
+
+    /** 单侧预绘：遍历全部可见行（含滚动附加行），跳过 SLOT_TOP，裁切到该侧 liveSideStrip。 */
+    private void drawMainSideSwitchHintsOnSide(android.graphics.Canvas canvas, MiStepLayout geometry,
+            int color, android.graphics.Paint plus, boolean currentSide) {
+        int saved = canvas.save();
+        try {
+            canvas.clipRect(liveSideStrip(geometry));
+            for (int i = 1; i < slots.length; i++) {
+                if (i == SLOT_TOP) continue;
+                Slot slot = slots[i];
+                if (slot == null || slot.occupied || slot.parked || slot.hint == null) continue;
+                int[] b;
+                if (slot.sideRow >= 0) {
+                    b = geometry.sideScrollBounds(slot.sideRow, sideScrolling ? sideOffset : 0f);
+                    boolean visible = currentSide
+                            ? slot.sideShown : new Rect(b[0], b[1], b[2], b[3]).intersect(
+                                    geometry.sideViewportLeft, geometry.sideViewportTop,
+                                    geometry.sideViewportRight, geometry.sideViewportBottom);
+                    if (!visible) continue;
+                } else {
+                    if (slot.index - 1 >= geometry.cellCount || slot.index < 1) continue;
+                    b = geometry.cellBounds(slot.index - 1);
+                    if (currentSide && !presentsSlot(slot)) continue;
+                }
+                int cellSave = canvas.save();
+                try {
+                    canvas.clipRect(b[0], b[1], b[2], b[3]);
+                    canvas.translate(b[0], b[1]);
+                    drawEmptyCellPlus(canvas, b[2] - b[0], b[3] - b[1], color, plus);
+                } finally { canvas.restoreToCount(cellSave); }
+            }
+        } finally { canvas.restoreToCount(saved); }
+    }
+
+    private void startMainSideSwitch(Object owner, MiStepLayout oldLayout, MiStepLayout target,
+            boolean right, java.util.List<Slot> moving, java.util.List<Float> baseX,
+            float viewportDx, Rect startViewportCrop, boolean[] finished) {
+        if (!mainSideAnimating || finished[0]) return;
+        final long startUptime = SystemClock.uptimeMillis() + 16L;
+        zoomCommandGeneration++;
+        zoomAnimUntil = startUptime + 280L + 250L;
+        writeZoomLine("anim " + target.mainScale + " " + target.mainOffsetY + " "
+                + target.mainOffsetX + " 280 at=" + startUptime);
+        if (topBar != null) topBar.beginDirectionFlip(owner, right, 280L);
+        android.animation.ValueAnimator animator = android.animation.ValueAnimator.ofFloat(0f, 1f);
+        animator.setDuration(280L);
+        // 与 WMS 的 startUptime = uptime + 16L 同帧起步，避免 Host 提前走完截断末帧。
+        animator.setStartDelay(16L);
+        animator.setInterpolator(new android.view.animation.PathInterpolator(.34f, .69f, .1f, 1.0f));
+        mainSideAnimator = animator;
+        animator.addUpdateListener(frame -> {
+            if (!mainSideAnimating || finished[0] || layout != oldLayout) return;
+            float p = (float) frame.getAnimatedValue();
+            for (int i = 0; i < moving.size(); i++) {
+                Slot slot = moving.get(i);
+                float from = slot.rect == null ? 0f : slot.rect[0];
+                float to = sideCellLeft(target, slot);
+                slot.view.setTranslationX(baseX.get(i) + (to - from) * p);
+            }
+            if (sideViewport != null && viewportDx != 0f)
+                shiftSideViewportCrop(viewportDx * p, startViewportCrop);
+            root.invalidate();
+        });
+        animator.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override public void onAnimationEnd(android.animation.Animator animation) {
+                finishMainSideSwitch(owner, oldLayout, right, true, moving, baseX, viewportDx, startViewportCrop, finished);
+            }
+            @Override public void onAnimationCancel(android.animation.Animator animation) {
+                finishMainSideSwitch(owner, oldLayout, right, false, moving, baseX, viewportDx, startViewportCrop, finished);
+            }
+        });
+        log("main side switch start right=" + right + " moving=" + moving.size()
+                + " viewportDx=" + viewportDx + " at=" + startUptime);
+        animator.start();
+    }
+
+    /** sideViewport position 保持 (0,0)，仅横向平移其裁剪框，防跨越屏幕期间被旧视口裁切。 */
+    private void shiftSideViewportCrop(float dxPx, Rect startViewportCrop) {
+        Object tx = null;
+        try {
+            Rect base = startViewportCrop != null ? startViewportCrop : sideViewportBounds();
+            tx = Class.forName("android.view.SurfaceControl$Transaction").getDeclaredConstructor().newInstance();
+            XposedHelpers.callMethod(tx, "setWindowCrop", sideViewport,
+                    new Rect(Math.round(base.left + dxPx), base.top,
+                            Math.round(base.right + dxPx), base.bottom));
+            XposedHelpers.callMethod(tx, "apply");
+        } catch (Throwable error) {
+            log("main side viewport crop shift failed: " + error);
+        } finally { closeSurfaceObject(tx, "close"); }
+    }
+
+    private void finishMainSideSwitch(Object owner, MiStepLayout oldLayout, boolean right,
+            boolean completed, java.util.List<Slot> moving, java.util.List<Float> baseX,
+            float viewportDx, Rect startViewportCrop, boolean[] finished) {
+        if (!mainSideAnimating || finished[0]) return;
+        finished[0] = true;
+        mainSideAnimator = null;
+        // 必须先还原真实副格 translation，再落地 Host 布局。
+        for (int i = 0; i < moving.size(); i++) {
+            if (moving.get(i).view != null) moving.get(i).view.setTranslationX(baseX.get(i));
+        }
+        if (completed) {
+            applyMainLayout(makeAdaptiveLayout(right));
+        } else {
+            if (topBar != null) topBar.cancelDirectionFlip(owner, oldLayout.mainOnRight);
+            if (sideViewport != null && viewportDx != 0f)
+                shiftSideViewportCrop(0f, startViewportCrop);
+        }
+        for (LiveSwapVisualLease lease : mainSideLeases) lease.restore();
+        mainSideLeases.clear();
+        for (int i = 1; i < slots.length; i++) {
+            if (i == SLOT_TOP) continue;
+            Slot slot = slots[i];
+            if (slot == null || !presentsSlot(slot)) continue;
+            updateHint(slot);
+        }
+        MiStepLiveBackdrop retiring = mainSideBackdrop;
+        mainSideBackdrop = null;
+        if (retiring != null) {
+            if (completed && root != null) retiring.closeAfterFrame(root);
+            else retiring.close();
+        }
+        mainSideMoving.clear();
+        mainSideBaseX.clear();
+        mainSideAnimating = false;
+        setLiveSwapInputBlocked(false);
+        zoomCommandGeneration++;
+        zoomAnimUntil = SystemClock.uptimeMillis();
+        if (completed && root != null) {
+            // 动画完整走完再等 40ms，校对 generation 后补写稳态；不提前截断 WMS 末帧。
+            final long generation = zoomCommandGeneration;
+            zoomAnimUntil = SystemClock.uptimeMillis() + 40L;
+            root.postDelayed(() -> {
+                if (generation != zoomCommandGeneration) return;
+                writeZoom(true);
+            }, 40L);
+        } else {
+            writeZoom(true);
+        }
+        log("main side switch finish completed=" + completed);
+    }
+
+    private void setMainSideInstant(boolean right) {
+        try {
+            applyMainLayout(makeAdaptiveLayout(right));
+            if (root != null && scene == ACTIVE && !workspaceEntering) writeZoom(true);
+        } catch (Throwable error) {
+            log("main side switch fallback failed: " + error);
+        }
+    }
+
+    /** 退出/锁屏/挂起等互斥入口的统一收尾；由 suspendSession / retainWorkspaceForLock 调用。 */
+    private void cancelMainSideSwitch() {
+        if (!mainSideAnimating) return;
+        if (mainSideAnimator != null) {
+            // 显式取消并置空；onAnimationCancel 会走 finishMainSideSwitch(completed=false) 的清理。
+            mainSideAnimator.cancel();
+            mainSideAnimator = null;
+        }
+        if (topBar != null) topBar.cancelDirectionFlip(mainSideAnimOwner, mainOnRight);
+        mainSideAnimOwner = null;
+        for (int i = 0; i < mainSideMoving.size(); i++) {
+            if (mainSideMoving.get(i).view != null)
+                mainSideMoving.get(i).view.setTranslationX(mainSideBaseX.get(i));
+        }
+        mainSideMoving.clear();
+        mainSideBaseX.clear();
+        for (LiveSwapVisualLease lease : mainSideLeases) lease.restore();
+        mainSideLeases.clear();
+        MiStepLiveBackdrop retiring = mainSideBackdrop;
+        mainSideBackdrop = null;
+        if (retiring != null) retiring.close();
+        mainSideAnimating = false;
+        setLiveSwapInputBlocked(false);
+        log("main side switch cancelled by scene exit");
     }
 
     /** Host geometry only. A live flip sends its correlated WMS zoom separately. */
@@ -6819,15 +8775,7 @@ public final class MiStepHost {
         }
         for (int i = 1; i < CELL_SLOT_COUNT; i++) {
             View backing = sideBackingViews[i];
-            if (backing == null
-                    || !(backing.getLayoutParams() instanceof FrameLayout.LayoutParams)) continue;
-            FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) backing.getLayoutParams();
-            int[] cell=target.cellBounds(i-1);
-            params.leftMargin = target.tabletLandscape?cell[0]:target.mainOnRight ? 0 : target.mainWidth;
-            params.topMargin = sideSegmentTop(i);
-            params.width = target.tabletLandscape?cell[2]-cell[0]:target.sideWidth;
-            params.height = sideSegmentHeight(i);
-            backing.setLayoutParams(params);
+            if (backing != null) backing.setLayoutParams(sideBackingParams(i));
         }
         root.requestLayout();
         root.invalidate();
@@ -6882,10 +8830,12 @@ public final class MiStepHost {
             if (slot.view == null) {
                 return;
             }
+            if (legacyTaskView(slot)) return; // The exact TaskView insets hook owns the region on SDK 33.
             Method m = slot.view.getClass().getMethod("setObscuredTouchRegion", Region.class);
             // Only side cells exist. Their own scaled contents still use targeted injection.
             Region arg = null;
-            if (liveSwapInputBlocked || (slot.sideRow >= 0 && !slot.sideShown)) {
+            if (liveSwapInputBlocked || fixedCellOutsideLayout(slot)
+                    || (slot.sideRow >= 0 && !slot.sideShown)) {
                 arg = new Region(0, 0, screenW, screenH);
             } else if (slot.index != SLOT_TOP && slot.rect != null) {
                 int[] rect = slot.rect;
@@ -7031,6 +8981,7 @@ public final class MiStepHost {
     }
 
     private void dismissSideToBackground(Slot slot) {
+        cancelSideLaunchPop(slot, true);
         if (scene != ACTIVE || !screenOn || keyguardLocked || transferBusy || promotion != null
                 || cellMotion != null || !isActive(slot) || !slot.occupied || slot.carrier
                 || slot.parked || slot.frozen || slot.promoting || slot.launching || slot.closing
@@ -7148,9 +9099,10 @@ public final class MiStepHost {
                     + (slots[slotIndex] != null && slots[slotIndex].carrier ? " carrier" : ""));
             if (scene != ACTIVE || transferBusy) return;
             Slot slot = slots[slotIndex];
-            if (slot.closing) return;
+            if (slot.closing || fixedCellOutsideLayout(slot)) return;
             if (!prepareSideRowTap(slot)) return;
             slotIndex = slot.index;
+            if (slot.occupied) cancelSideLaunchPop(slot, true);
             if (slot.carrier) {
                 restoreCarrierToMain();
                 return;
@@ -7244,6 +9196,24 @@ public final class MiStepHost {
 
     /** Collect the actual fullscreen task; no captured app or desktop participates. */
     private void startLiveCollect(Slot slot, LiveTask task) {
+        if (legacyTaskView(slot)) {
+            if (!isActive(slot) || promotion != null) {
+                transferBusy = false;
+                finishPendingSuspend();
+                return;
+            }
+            bindTask(slot, task.id, task.token);
+            Promotion ticket = new Promotion(slot, slots);
+            ticket.sceneEpoch = sceneEpoch;
+            ticket.bindingEpoch = slot.taskEpoch;
+            ticket.previousMain = task;
+            ticket.nativeCollect = true;
+            ticket.previousMainCandidate = ownedTasks.get(task.token);
+            promotion = ticket;
+            statusBar.hideFor(ticket, () -> failPromotion(ticket, "collect status-bar lease expired"));
+            startLegacyPromotion(ticket, null, task, true);
+            return;
+        }
         final MiStepLayout geometry = layout;
         final int width = screenW, height = screenH;
         final Object hostSurface;
@@ -7291,7 +9261,7 @@ public final class MiStepHost {
                 boolean accepted = false;
                 try {
                     if (externalPromotionCurrent(ticket) && layout == geometry) {
-                        Object shell = XposedHelpers.getObjectField(transitions, "mTransitions");
+                        Object shell = shellTransitionsObject();
                         if (SystemClock.uptimeMillis() < zoomAnimUntil || !Boolean.TRUE.equals(
                                 ShellCompat.call(shell, "isIdle")))
                             throw new IllegalStateException("workspace or native transition still animating");
@@ -7362,6 +9332,7 @@ public final class MiStepHost {
         updateHint(slot);
         updateTouchRegion(slot);
         publishDesktopSideTasks();
+        if (ticket.legacySideRequest != null) releaseLegacySideLease(ticket, true);
         log("live collect settled task=" + ticket.taskId + " side=" + result.sideOwned
                 + " confirmed=" + result.rolesConfirmed + " animated=" + result.succeeded + " error=" + result.error);
         main.post(this::compactCellsAfterCollection);
@@ -7378,6 +9349,9 @@ public final class MiStepHost {
         if (slotIndex <= SLOT_MAIN || slotIndex >= SLOT_COUNT) {
             return;
         }
+        // 4 副格滚动中从通知/调试等旁路直接升主时，先把滚动位收敛为对应物理槽，
+        // 否则 livePeers 与 cellRect 会按旧 index 计算，视口外同伴可能丢失/错位。
+        if (sideScrolling) finishSideScroll();
         Slot cellSlot = slots[slotIndex];
         if (scene != ACTIVE || !screenOn || keyguardLocked || transferBusy
                 || swapPreview != null || cellSlot.parked
@@ -7422,6 +9396,13 @@ public final class MiStepHost {
                 ticket.previousMain = desktopLaunch ? null : findMainTask();
                 if (ticket.previousMain == null) ticket.homeBeforeCover = existingHomeTask();
                 traceSwap(ticket);
+                if (legacyTaskView(cellSlot)) {
+                    main.post(() -> {
+                        ticket.nativeHome = ticket.previousMain == null;
+                        startLegacyPromotion(ticket, new LiveTask(cellSlot), ticket.previousMain, false);
+                    });
+                    return;
+                }
                 if (ticket.previousMain == null) {
                     // Home remains anchored. Its state is retained by its original
                     // task, rather than by animating or repainting a Home snapshot.
@@ -7451,6 +9432,796 @@ public final class MiStepHost {
         })) failPromotion(ticket, "Shell executor unavailable");
     }
 
+    private void startLegacyPromotion(Promotion ticket, LiveTask outgoing, LiveTask incoming, boolean collect) {
+        if (!isActive(ticket.slot) || (promotion != null && promotion != ticket) || ticket.cancelled) return;
+        final Slot slot = ticket.slot;
+        final MiStepLayout geometry = layout;
+        final MiStepLayout target = (!collect && outgoing != null && incoming != null
+                && slot.index != SLOT_TOP && slot.index < CELL_SLOT_COUNT)
+                ? makeAdaptiveLayout(geometry.tabletLandscape
+                        ? geometry.mainOnRight : workspaceOptions.mainOnRightAfterSwap(geometry.mainOnRight))
+                : geometry;
+        final boolean flip = target.mainOnRight != geometry.mainOnRight;
+        if (!collect && outgoing != null && incoming != null && slot.index != SLOT_TOP) {
+            log("legacy swap mode=" + workspaceOptions.swapMode
+                    + " mainRight=" + geometry.mainOnRight + " -> " + target.mainOnRight
+                    + " flip=" + flip);
+        }
+        promotion = ticket;
+        transferBusy = false;
+        ticket.nativeSwap = ticket.legacyTransfer = true;
+        ticket.nativeFlip = flip;
+        ticket.previousLayout = geometry;
+        ticket.targetLayout = target;
+        ticket.targetMainOnRight = target.mainOnRight;
+        slot.promoting = true;
+        if (incoming != null) {
+            OwnedTask candidate = ownedTasks.computeIfAbsent(incoming.token,
+                    ignored -> new OwnedTask(incoming.id, incoming.token));
+            candidate.recoveryCandidate = true;
+            candidate.recoveryController = slot.controller;
+            ticket.previousMainCandidate = candidate;
+        }
+        if (slot.index != SLOT_TOP) {
+            if (flip) {
+                for (int i = 1; i < CELL_SLOT_COUNT; i++) {
+                    Slot peer = slots[i];
+                    if (peer == slot || !peer.occupied) continue;
+                    if (peer.parked || peer.frozen || peer.carrier || peer.launching || peer.promoting
+                            || peer.windowMode != 6 || peer.taskToken == null || peer.controller == null) {
+                        deliverLegacyResult(ticket, new MiStepLegacyTaskTransfer.Result(
+                                false, true, false, "peer not live for legacy flip slot=" + i));
+                        return;
+                    }
+                    ticket.livePeers.add(new LivePeerBinding(peer));
+                }
+            }
+            // 对齐现代路径视觉租约：在真实任务借出之前挂载壁纸/空槽 '+' 底层，避免升主空白紫洞与翻边孔洞。
+            if (wallpaperBackdrop != null && !wallpaperBackdrop.isRecycled()) {
+                try {
+                    int revealEmptySlots = (collect || ticket.nativeHome) ? (1 << slot.index) : 0;
+                    Rect originalSide = liveSideStrip(geometry);
+                    Rect targetSide = liveSideStrip(target);
+                    ticket.liveBackdrop = MiStepLiveBackdrop.create(liveHostRootSurface(), wallpaperBackdrop,
+                            screenW, screenH, originalSide, targetSide,
+                            canvas -> drawLiveEmptyHints(canvas, geometry, target, revealEmptySlots),
+                            MiStepHost::log);
+                } catch (Throwable error) {
+                    log("legacy live backdrop skipped: " + error);
+                }
+            }
+            // 收纳期间保留 Host 空槽 '+' 直到 prepareCollectHandoff；升主/互换交由 liveBackdrop 托底。
+            ticket.liveVisual = new LiveSwapVisualLease(sideBackingViews[slot.index],
+                    collect ? null : slot.hint);
+            if (flip) {
+                for (int i = 1; i < CELL_SLOT_COUNT; i++) if (i != slot.index) {
+                    ticket.peerVisuals.add(new LiveSwapVisualLease(sideBackingViews[i], slots[i].hint));
+                }
+            }
+            if (!setLiveSwapInputBlocked(true)) {
+                deliverLegacyResult(ticket, new MiStepLegacyTaskTransfer.Result(
+                        false, true, false, "transition input window unavailable"));
+                return;
+            }
+            // 仅收纳/互换需要保持目标 SurfaceView 打开以承接进入副格的应用；升主时交由 motion 隐藏旧容器。
+            if (incoming != null) prepareCellSurface(slot);
+        }
+        // 与状态栏淡出并行发出精确 Legacy 侧格租约：提前唤醒下方 Home 并省掉起飞时的广播往返。
+        if (slot.index != SLOT_TOP && incoming != null) {
+            startLegacySidePrep(ticket, incoming, collect && ticket.legacyTransfer);
+        }
+        final Runnable beginTransfer = () -> {
+            if (promotion != ticket || ticket.cancelled) return;
+            if (ticket.cancelRequested || !externalPromotionCurrent(ticket)
+                    || suspendRequested || layout != ticket.previousLayout
+                    || (flip && !livePeerBindingsCurrent(ticket))) {
+                deliverLegacyResult(ticket, new MiStepLegacyTaskTransfer.Result(
+                        false, true, false, "legacy promotion cancelled before start"));
+                return;
+            }
+            ticket.legacyTransferRunning = true;
+            if (flip && topBar != null) {
+                topBar.beginDirectionFlip(ticket, target.mainOnRight,
+                        MiStepLegacyTaskMotion.DURATION_MS);
+            }
+            runLegacyTransfer(slot, outgoing, incoming, collect, true, ticket,
+                    () -> externalPromotionCurrent(ticket) && !suspendRequested
+                            && (layout == ticket.previousLayout
+                                    || (ticket.nativeFlip && layout == ticket.targetLayout))
+                            && (!ticket.nativeFlip || livePeerBindingsCurrent(ticket)),
+                    result -> deliverLegacyResult(ticket, result));
+        };
+        if (slot.index == SLOT_TOP) {
+            beginTransfer.run();
+            return;
+        }
+        final Runnable waitHost = () -> afterLiveHostFrame(ticket, beginTransfer);
+        if (statusBar.owns(ticket)) statusBar.runAfterHiddenFrame(ticket, waitHost);
+        else waitHost.run();
+    }
+
+    /** 统一在主线程收敛 Legacy 任务交接结果，并在未提交时立即释放服务端临时租约与恢复原侧布局。 */
+    private void deliverLegacyResult(Promotion ticket, MiStepLegacyTaskTransfer.Result result) {
+        if (!result.committed) {
+            releaseLegacySideLease(ticket, false);
+            if (ticket.nativeFlip) {
+                if (topBar != null && ticket.previousLayout != null) {
+                    try { topBar.cancelDirectionFlip(ticket, ticket.previousLayout.mainOnRight); }
+                    catch (Throwable error) { log("legacy flip top-bar revert skipped: " + error); }
+                }
+                if (ticket.previousLayout != null && layout != ticket.previousLayout) {
+                    try { applyMainLayout(ticket.previousLayout); }
+                    catch (Throwable error) { log("legacy flip layout recovery skipped: " + error); }
+                }
+                if (pendingLiveZoom == null && ticket.liveZoomGuardUntil > 0L
+                        && zoomAnimUntil == ticket.liveZoomGuardUntil) {
+                    zoomAnimUntil = 0L;
+                    writeZoom(true);
+                }
+            }
+        }
+        ticket.nativeSubmitted = result.submitted;
+        Throwable error = result.committed ? null : new IllegalStateException(result.detail);
+        if (ticket.nativeCollect) finishLiveCollect(ticket, new MiStepLiveSwap.Result(
+                result.animated, result.committed, result.committed || result.original, error));
+        else if (ticket.nativeHome) finishLiveHome(ticket, new MiStepLiveSwap.Result(
+                result.committed, !result.committed && result.original,
+                result.committed || result.original, error));
+        else finishLiveSwap(ticket, new MiStepLiveSwap.Result(
+                result.animated, result.committed, result.committed || result.original, error));
+        if (promotion == ticket && !ticket.cancelled && !ticket.nativeCompleting) {
+            ticket.cancelled = true;
+            promotion = null;
+            restoreLiveSwapVisual(ticket);
+            statusBar.finish(ticket);
+            finishPendingSuspend();
+        }
+    }
+
+    /** 在主线程并行等待翻边新布局帧提交与 system_server 缩放事务回放就绪（最长 900ms）。 */
+    private void commitLegacyFlip(Promotion ticket, LiveSwapZoom.Zoom zoom, boolean restoring,
+            java.util.concurrent.atomic.AtomicReference<Object> replayHolder,
+            Consumer<Boolean> ready) {
+        if (restoring) LiveSwapZoom.closeReplay(replayHolder.getAndSet(null));
+        final java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean();
+        final boolean[] seen = {false, false};
+        final String[] error = {null};
+        final Runnable[] timeoutRef = {null};
+        final Runnable finish = () -> {
+            if (!done.compareAndSet(false, true)) return;
+            if (timeoutRef[0] != null) main.removeCallbacks(timeoutRef[0]);
+            boolean ok = error[0] == null && seen[0] && seen[1]
+                    && (restoring || externalPromotionCurrent(ticket))
+                    && LiveSwapZoom.replayOpen(replayHolder.get());
+            if (!ok) {
+                if (!restoring) LiveSwapZoom.closeReplay(replayHolder.getAndSet(null));
+                log("legacy flip commit failed restoring=" + restoring + " reason="
+                        + (error[0] != null ? error[0] : "incomplete/cancelled"));
+            }
+            ready.accept(ok);
+        };
+        timeoutRef[0] = () -> {
+            if (error[0] == null) error[0] = "legacy flip layout/zoom commit timeout";
+            finish.run();
+        };
+        main.postDelayed(timeoutRef[0], 900L);
+        try {
+            applyLiveMainLayout(ticket, zoom, restoring, frameAck -> main.post(() -> {
+                if (done.get() || seen[0]) return;
+                seen[0] = true;
+                if (frameAck == null || !frameAck.confirms(zoom.generation)) {
+                    error[0] = frameAck == null ? "null Host layout ack" : frameAck.error;
+                    finish.run();
+                    return;
+                }
+                if (seen[1]) finish.run();
+            }));
+            applyLiveZoom(ticket, zoom, zoomAck -> main.post(() -> {
+                if (done.get() || seen[1]) {
+                    if (zoomAck != null) LiveSwapZoom.closeReplay(zoomAck.finishReplay);
+                    return;
+                }
+                seen[1] = true;
+                if (zoomAck == null || !zoomAck.confirmsFinish(zoom)) {
+                    if (zoomAck != null) LiveSwapZoom.closeReplay(zoomAck.finishReplay);
+                    error[0] = zoomAck == null ? "null WMS zoom ack"
+                            : (zoomAck.error != null ? zoomAck.error : "WMS finish replay unconfirmed");
+                    finish.run();
+                    return;
+                }
+                LiveSwapZoom.closeReplay(replayHolder.getAndSet(zoomAck.finishReplay));
+                if (seen[0]) finish.run();
+            }));
+        } catch (Throwable failure) {
+            error[0] = failure.toString();
+            finish.run();
+        }
+    }
+
+    /** 翻边尾段单飞预提交：提前并行做 Host 新布局帧与 WMS ZOOM64 回放，落位时 0ms 复用结果。 */
+    private final class LegacyFlipDriver {
+        final Promotion ticket;
+        final LiveSwapZoom.Zoom target;
+        final java.util.concurrent.atomic.AtomicReference<Object> replay;
+        final java.util.List<Consumer<Boolean>> waiters = new java.util.ArrayList<>();
+        boolean started, done, ok;
+
+        LegacyFlipDriver(Promotion ticket, LiveSwapZoom.Zoom target,
+                java.util.concurrent.atomic.AtomicReference<Object> replay) {
+            this.ticket = ticket; this.target = target; this.replay = replay;
+        }
+
+        void start() {
+            if (started) return;
+            started = true;
+            final long at = SystemClock.uptimeMillis();
+            log("legacy flip zoom stage=precommit start gen=" + target.generation + " uptime=" + at);
+            commitLegacyFlip(ticket, target, false, replay, result -> {
+                done = true; ok = result;
+                log("legacy flip zoom stage=precommit done ok=" + result + " elapsed="
+                        + (SystemClock.uptimeMillis() - at) + " uptime=" + SystemClock.uptimeMillis());
+                if (!waiters.isEmpty()) {
+                    java.util.List<Consumer<Boolean>> copy = new java.util.ArrayList<>(waiters);
+                    waiters.clear();
+                    for (Consumer<Boolean> waiter : copy) waiter.accept(result);
+                }
+            });
+        }
+
+        void await(Consumer<Boolean> ready) {
+            if (done) { ready.accept(ok); return; }
+            waiters.add(ready);
+            start();
+        }
+    }
+
+    private void runLegacyTransfer(Slot slot, LiveTask outgoing, LiveTask incoming, boolean collect,
+            boolean front, Promotion ticket, java.util.function.BooleanSupplier current,
+            Consumer<MiStepLegacyTaskTransfer.Result> completed) {
+        MiStepLegacyTaskTransfer.sTrace = MiStepHost::log;
+        final boolean flip = ticket != null && ticket.legacyTransfer && ticket.nativeFlip
+                && slot.index != SLOT_TOP && slot.index < CELL_SLOT_COUNT;
+        final MiStepLayout geometry = ticket != null && ticket.previousLayout != null
+                ? ticket.previousLayout : layout;
+        final MiStepLayout target = ticket != null && ticket.targetLayout != null
+                ? ticket.targetLayout : geometry;
+        final LiveSwapZoom.Zoom oldZoom = flip ? new LiveSwapZoom.Zoom(++zoomCommandGeneration,
+                geometry.mainScale, geometry.mainOffsetX, geometry.mainOffsetY) : null;
+        final LiveSwapZoom.Zoom targetZoom = flip ? new LiveSwapZoom.Zoom(++zoomCommandGeneration,
+                target.mainScale, target.mainOffsetX, target.mainOffsetY) : null;
+        final java.util.concurrent.atomic.AtomicReference<Object> flipReplay =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicBoolean flipMutated =
+                new java.util.concurrent.atomic.AtomicBoolean();
+        final LegacyFlipDriver flipDriver = flip
+                ? new LegacyFlipDriver(ticket, targetZoom, flipReplay) : null;
+        Consumer<MiStepLegacyTaskTransfer.Result> finish = result -> main.post(() -> {
+            LiveSwapZoom.closeReplay(flipReplay.getAndSet(null));
+            log("legacy sync handoff slot=" + slot.index + " out=" + (outgoing == null ? "-" : outgoing.id)
+                    + " in=" + (incoming == null ? "-" : incoming.id) + " flip=" + flip
+                    + " committed=" + result.committed + " animated=" + result.animated
+                    + " restored=" + result.original + " detail=" + result.detail);
+            completed.accept(result);
+        });
+        final MiStepLegacyTaskMotion motion;
+        final float targetSideScale = (slot.index > SLOT_MAIN && slot.index < CELL_SLOT_COUNT)
+                ? target.cellScale(slot.index - 1) : scaleFor(slot);
+        try {
+            if (ticket != null && ticket.legacyTransfer && slot.index != SLOT_TOP) {
+                final LiveSwapGeometry.Rect outStart, inEnd;
+                if (slot.index < CELL_SLOT_COUNT) {
+                    outStart = liveCellRect(geometry, slot.index);
+                    inEnd = liveCellRect(target, slot.index);
+                } else {
+                    int[] rect = slot.rect;
+                    if (rect == null) throw new IllegalStateException("legacy cell geometry unavailable");
+                    float sideScale = scaleFor(slot);
+                    LiveSwapGeometry.Rect fallbackCell = new LiveSwapGeometry.Rect(rect[0], rect[1],
+                            screenW * sideScale, screenH * sideScale);
+                    outStart = fallbackCell;
+                    inEnd = fallbackCell;
+                }
+                LiveSwapGeometry.Rect outEnd = liveMainRect(target);
+                LiveSwapGeometry.Rect inStart = liveMainRect(geometry);
+                boolean hideSideOnFinish = !collect && incoming == null;
+                Object sideContainer = hideSideOnFinish
+                        ? MiStepLegacyTaskTransfer.surface(slot.controller) : null;
+                MiStepLegacyTaskMotion.Peer[] motionPeers = null;
+                Object[] cellBackgrounds;
+                if (flip) {
+                    cellBackgrounds = new Object[CELL_SLOT_COUNT - 1];
+                    for (int i = 1; i < CELL_SLOT_COUNT; i++) cellBackgrounds[i - 1] = slots[i].cellBackground;
+                    if (!ticket.livePeers.isEmpty()) {
+                        motionPeers = new MiStepLegacyTaskMotion.Peer[ticket.livePeers.size()];
+                        for (int i = 0; i < ticket.livePeers.size(); i++) {
+                            Slot pSlot = ticket.livePeers.get(i).slot;
+                            LiveSwapGeometry.Task pTask = new LiveSwapGeometry.Task(
+                                    pSlot.taskId, pSlot.taskToken, screenW, screenH,
+                                    liveCellRect(geometry, pSlot.index), liveCellRect(target, pSlot.index));
+                            motionPeers[i] = new MiStepLegacyTaskMotion.Peer(pTask, pSlot.controller,
+                                    logicalBounds(pSlot), geometry.cellScale(pSlot.index - 1),
+                                    target.cellScale(pSlot.index - 1));
+                        }
+                    }
+                } else {
+                    cellBackgrounds = slot.cellBackground == null ? null : new Object[]{slot.cellBackground};
+                }
+                motion = new MiStepLegacyTaskMotion(liveHostRootSurface(),
+                        outgoing == null ? null : new LiveSwapGeometry.Task(
+                                outgoing.id, outgoing.token, screenW, screenH, outStart, outEnd),
+                        incoming == null ? null : new LiveSwapGeometry.Task(
+                                incoming.id, incoming.token, screenW, screenH, inStart, inEnd),
+                        motionPeers, cellBackgrounds, sideContainer, ticket.liveBackdrop,
+                        hideSideOnFinish, flip, new Rect(0, geometry.topStrip, screenW, screenH));
+            } else motion = null;
+        } catch (Throwable failure) {
+            finish.accept(new MiStepLegacyTaskTransfer.Result(false, true, false, failure.toString()));
+            return;
+        }
+        final java.util.concurrent.atomic.AtomicReference<MiStepLegacyTaskTransfer> transferRef =
+                flip ? new java.util.concurrent.atomic.AtomicReference<>() : null;
+        if (flipDriver != null) {
+            final java.util.concurrent.atomic.AtomicBoolean prequeueRequested =
+                    new java.util.concurrent.atomic.AtomicBoolean();
+            motion.setProgress(value -> {
+                if (value >= MiStepLegacyTaskMotion.PREQUEUE_VALUE
+                        && prequeueRequested.compareAndSet(false, true)) {
+                    executeOnShell(() -> {
+                        MiStepLegacyTaskTransfer transfer = transferRef == null ? null : transferRef.get();
+                        if (transfer != null) transfer.prequeue();
+                    });
+                }
+                if (value < MiStepLegacyTaskMotion.PRECOMMIT_VALUE || flipDriver.started) return;
+                if (!externalPromotionCurrent(ticket) || !current.getAsBoolean()) return;
+                flipMutated.set(true);
+                flipDriver.start();
+            });
+        }
+        if (!executeOnShell(() -> {
+            try {
+                if (!current.getAsBoolean()) throw new IllegalStateException("stale legacy binding");
+                Object fromInfo = outgoing == null ? null : rootInfo(outgoing);
+                Object toInfo = incoming == null ? null : rootInfo(incoming);
+                if (outgoing != null && fromInfo == null && incoming == null
+                        && absentFromShellAndController(slot, outgoing)) {
+                    finish.accept(new MiStepLegacyTaskTransfer.Result(true, false, false, "task already gone"));
+                    return;
+                }
+                final int fromMode = fromInfo == null ? 0 : windowModeOf(fromInfo);
+                if ((outgoing != null && (!ordinaryRoot(fromInfo, fromMode)
+                        || (fromMode != 6 && fromMode != 1)))
+                        || (incoming != null && (!ordinaryRoot(toInfo, 1)
+                        || (collect && !mainTaskVisible(toInfo)))))
+                    throw new IllegalStateException("legacy source identity or role changed");
+                MiStepLegacyTaskTransfer.Key from = legacyKey(outgoing, fromInfo);
+                MiStepLegacyTaskTransfer.Key to = legacyKey(incoming, toInfo);
+                LiveTask home = collect ? existingHomeForCollection(incoming) : null;
+                if (home != null && !isHomeRoot(rootInfo(home)))
+                    throw new IllegalStateException("same Home unavailable for collection");
+                if (ticket != null && home != null) {
+                    ticket.collectionHome = home;
+                    ticket.liveMainUserId = XposedHelpers.getIntField(rootInfo(home), "userId");
+                }
+                if (ticket != null && from != null) ticket.liveMainUserId = from.user;
+                if (ticket != null && ticket.previousMainCandidate != null && to != null)
+                    ticket.previousMainCandidate.userId = to.user;
+
+                Object wct = newTaskWct(), undo = newTaskWct();
+                if (from != null) {
+                    appendLegacyFullscreen(wct, slot, from.token, front);
+                    if (fromMode == 6) appendLegacySide(undo, slot, from.token, true);
+                    else appendLegacyFullscreen(undo, slot, from.token, front);
+                }
+                if (to != null) {
+                    if (home != null) XposedHelpers.callMethod(wct, "reorder", home.token, true);
+                    appendLegacySide(wct, slot, to.token, false);
+                    appendLegacyFullscreen(undo, slot, to.token, true);
+                }
+                if (ticket != null) for (Object token : ticket.otherSideTokens) {
+                    XposedHelpers.callMethod(wct, "setHidden", token, false);
+                    XposedHelpers.callMethod(wct, "reorder", token, true);
+                }
+                final Object[] revealedLeash = {null};
+                MiStepTopTaskTransition reveal = ticket == null ? null : ticket.revealTransition;
+                // 收纳到达 100% 后先隐藏 '+' 并等待一帧；原地放大翻边到达 100% 后并行提交新侧布局帧与 WMS 缩放回放。
+                final Consumer<Consumer<Boolean>> beforeCommit;
+                final Consumer<Consumer<Boolean>> beforeRollback;
+                final java.util.function.BiConsumer<Object, Boolean> onSurfaceCommit;
+                if (flip) {
+                    beforeCommit = ready -> main.post(() -> {
+                        flipMutated.set(true);
+                        final long waitAt = SystemClock.uptimeMillis();
+                        log("legacy flip zoom stage=animEnd preStarted=" + flipDriver.started
+                                + " preDone=" + flipDriver.done + " uptime=" + waitAt);
+                        flipDriver.await(ok -> {
+                            log("legacy flip zoom stage=gate ok=" + ok + " waited="
+                                    + (SystemClock.uptimeMillis() - waitAt)
+                                    + " preDone=" + flipDriver.done + " uptime=" + SystemClock.uptimeMillis());
+                            if (ok) {
+                                ready.accept(true);
+                            } else {
+                                flipMutated.set(false);
+                                LiveSwapZoom.Zoom restoreZoom = oldZoom.withNewGeneration(++zoomCommandGeneration);
+                                commitLegacyFlip(ticket, restoreZoom, true, flipReplay,
+                                        ignored -> ready.accept(false));
+                            }
+                        });
+                    });
+                    beforeRollback = ready -> main.post(() -> {
+                        if (!flipMutated.get()) { ready.accept(true); return; }
+                        Runnable restore = () -> {
+                            if (!flipMutated.compareAndSet(true, false)) {
+                                ready.accept(true);
+                                return;
+                            }
+                            LiveSwapZoom.Zoom restoreZoom = oldZoom.withNewGeneration(++zoomCommandGeneration);
+                            commitLegacyFlip(ticket, restoreZoom, true, flipReplay, ready);
+                        };
+                        if (flipDriver != null && flipDriver.started && !flipDriver.done)
+                            flipDriver.await(ignored -> main.post(restore));
+                        else restore.run();
+                    });
+                    onSurfaceCommit = (tx, rollback) -> {
+                        Object replay = flipReplay.getAndSet(null);
+                        if (LiveSwapZoom.replayOpen(replay)) {
+                            try { XposedHelpers.callMethod(tx, "merge", replay); }
+                            finally { LiveSwapZoom.closeReplay(replay); }
+                        } else if (!rollback) {
+                            LiveSwapZoom.closeReplay(replay);
+                            throw new IllegalStateException("legacy flip WMS finish replay missing");
+                        }
+                    };
+                } else {
+                    beforeCommit = (collect && ticket != null
+                            && ticket.legacyTransfer && slot.index != SLOT_TOP)
+                            ? ready -> main.post(() -> prepareCollectHandoff(ticket, ready)) : null;
+                    beforeRollback = null;
+                    if (ticket == null && incoming != null && !collect && slot.launchPopPending) {
+                        // beta54（任务3）：adoption 的 giveView() 在同一条 tx 里会把 leash 写成满格 alpha=1；
+                        // 在这条即将提交的原子事务末尾立即改回 0.65× 居中 + alpha=0，并锁 parent alpha=0。
+                        onSurfaceCommit = (tx, rollback) -> {
+                            if (rollback || !slot.launchPopPending) return;
+                            try {
+                                Object popLeash = getSurfaceField(slot.controller, "mTaskLeash");
+                                if (popLeash != null)
+                                    writeSideLaunchPopTransform(tx, slot, popLeash,
+                                            SideLaunchZoomGeometry.START_SCALE, 0f);
+                                Object popParent = getSurfaceField(slot.controller, "mSurfaceControl");
+                                if (popParent != null)
+                                    XposedHelpers.callMethod(tx, "setAlpha", popParent, 0f);
+                            } catch (Throwable maskError) {
+                                log("legacy launch pop precommit mask failed: " + maskError);
+                            }
+                        };
+                    } else onSurfaceCommit = null;
+                }
+                Runnable submit = () -> {
+                    try {
+                        log("legacy takeoff zoom stage=submit flip=" + flip + " uptime="
+                                + SystemClock.uptimeMillis());
+                        MiStepLegacyTaskTransfer transfer = new MiStepLegacyTaskTransfer(slot.controller, from, fromMode, to,
+                                logicalBounds(slot), targetSideScale, wct, undo, key -> {
+                                    try { return rootInfo(new LiveTask(key.id, key.token, null)); }
+                                    catch (Exception error) { throw new IllegalStateException(error); }
+                                }, current, action -> main.postDelayed(() -> executeOnShell(action), 48L),
+                                action -> main.post(() -> executeOnShell(action)),
+                                reveal == null ? null : (tx, leash) -> {
+                                    TopTaskReturnPolicy.RevealFrame frame = reveal.initialRevealFrame();
+                                    if (frame == null) return;
+                                    XposedHelpers.callMethod(tx, "setMatrix", leash, frame.scaleX, 0f, 0f, frame.scaleY);
+                                    XposedHelpers.callMethod(tx, "setPosition", leash, frame.x, frame.y);
+                                    revealedLeash[0] = leash;
+                                }, motion, beforeCommit, beforeRollback, onSurfaceCommit, result -> {
+                                    if (result.committed && reveal != null && revealedLeash[0] != null)
+                                        reveal.setLiveSurface(revealedLeash[0]);
+                                    // 对齐 HyperOS finishLiveResult：在 Shell 完成回调就地交接主区焦点并置位
+                                    // liveMainFocusPrepared，根治收纳焦点卡死副格及 120ms 收尾僵停。
+                                    if (result.committed && ticket != null && ticket.legacyTransfer
+                                            && externalPromotionCurrent(ticket)) {
+                                        try { ticket.liveMainFocusResult = requestLiveMainFocus(ticket); }
+                                        catch (Throwable error) {
+                                            ticket.liveMainFocusResult = PromotionFocusTransfer.Result.UNAVAILABLE;
+                                            log("legacy live main focus request unavailable: " + error);
+                                        }
+                                        ticket.liveMainFocusPrepared = true;
+                                        log("legacy live main focus result=" + ticket.liveMainFocusResult + " task="
+                                                + (ticket.nativeCollect ? (ticket.collectionHome == null ? -1
+                                                        : ticket.collectionHome.id) : ticket.taskId)
+                                                + " uptime=" + SystemClock.uptimeMillis());
+                                    }
+                                    finish.accept(result);
+                                });
+                        transfer.hideOutgoingOnReturn(ticket != null && ticket.background);
+                        if (transferRef != null) transferRef.set(transfer);
+                        transfer.start();
+                    } catch (Throwable failure) {
+                        finish.accept(new MiStepLegacyTaskTransfer.Result(false, true, false, failure.toString()));
+                    }
+                };
+                if (to == null) submit.run();
+                else if (ticket != null && ticket.legacySidePrep != null)
+                    awaitLegacySidePrep(ticket, ticket.legacySidePrep, home,
+                            collect && ticket.legacyTransfer && slot.index != SLOT_TOP,
+                            current, submit, finish);
+                else prepareLegacySide(to, collect && ticket != null && ticket.legacyTransfer
+                        && slot.index != SLOT_TOP, home, ticket, current, submit, finish);
+            } catch (Throwable failure) {
+                finish.accept(new MiStepLegacyTaskTransfer.Result(false, true, false, failure.toString()));
+            }
+        })) finish.accept(new MiStepLegacyTaskTransfer.Result(false, true, false, "no Shell queue"));
+    }
+
+    private MiStepLegacyTaskTransfer.Key legacyKey(LiveTask task, Object info) {
+        return task == null ? null : new MiStepLegacyTaskTransfer.Key(
+                task.id, XposedHelpers.getIntField(info, "userId"), task.token);
+    }
+
+    private static Object newTaskWct() {
+        return ShellCompat.construct(XposedHelpers.findClass("android.window.WindowContainerTransaction",
+                MiStepHost.class.getClassLoader()));
+    }
+
+    private void appendLegacySide(Object wct, Slot slot, Object token, boolean restoreCaption) {
+        XposedHelpers.callMethod(wct, "setWindowingMode", token, 6);
+        XposedHelpers.callMethod(wct, "setBounds", token, logicalBounds(slot));
+        applyTopConfiguration(wct, token, slot);
+        if (restoreCaption && slot.index != SLOT_TOP && slot.controller != null) {
+            try {
+                ShellCompat.addTaskViewCaptionInsets(wct, token, slot.controller,
+                        android.view.WindowInsets.Type.captionBar());
+            } catch (Throwable error) { log("legacy side caption restore skipped: " + error); }
+        }
+        XposedHelpers.callMethod(wct, "setFocusable", token, true);
+        XposedHelpers.callMethod(wct, "setHidden", token, false);
+        XposedHelpers.callMethod(wct, "reorder", token, true);
+    }
+
+    private void appendLegacyFullscreen(Object wct, Slot slot, Object token, boolean front) {
+        XposedHelpers.callMethod(wct, "setWindowingMode", token, 0);
+        XposedHelpers.callMethod(wct, "setBounds", token, new Rect());
+        if (slot.index != SLOT_TOP && slot.controller != null) {
+            try {
+                ShellCompat.removeTaskViewCaptionInsets(wct, token, slot.controller,
+                        android.view.WindowInsets.Type.captionBar());
+            } catch (Throwable error) { log("legacy fullscreen caption removal skipped: " + error); }
+        }
+        if (slot.index == SLOT_TOP) {
+            XposedHelpers.callMethod(wct, "setAppBounds", token, (Object) null);
+            XposedHelpers.callMethod(wct, "setScreenSizeDp", token, 0, 0);
+            XposedHelpers.callMethod(wct, "setSmallestScreenWidthDp", token, 0);
+        }
+        XposedHelpers.callMethod(wct, "setFocusable", token, true);
+        XposedHelpers.callMethod(wct, "setHidden", token, !front);
+        XposedHelpers.callMethod(wct, "reorder", token, front);
+    }
+
+    /** 与状态栏隐藏并行申请精确侧格租约；Home 的 visible/3帧验收仍留在起飞 gate 之后。 */
+    private void startLegacySidePrep(Promotion ticket, LiveTask incoming, boolean collectReveal) {
+        if (ticket == null || incoming == null || ticket.legacySidePrep != null) return;
+        final LegacySidePrep prep = new LegacySidePrep();
+        ticket.legacySidePrep = prep;
+        ticket.legacySideRequest = prep.request;
+        if (!executeOnShell(() -> {
+            try {
+                Object info = rootInfo(incoming);
+                if (info == null || !ordinaryRoot(info, 1) || !externalPromotionCurrent(ticket)) {
+                    settleLegacySidePrep(ticket, prep, false, "legacy side source identity unavailable");
+                    return;
+                }
+                MiStepLegacyTaskTransfer.Key task = legacyKey(incoming, info);
+                final android.os.Bundle row = new android.os.Bundle();
+                row.putBinder("owner", desktopSceneOwner);
+                row.putBinder("task", (android.os.IBinder) XposedHelpers.callMethod(task.token, "asBinder"));
+                row.putBinder("request", prep.request);
+                row.putInt("taskId", task.id);
+                row.putInt("displayId", 0);
+                row.putInt("userId", task.user);
+                row.putBoolean("collectReveal", collectReveal);
+                Runnable timeout = () -> settleLegacySidePrep(ticket, prep, false,
+                        "legacy side lease timed out");
+                synchronized (prep) { prep.timeout = timeout; }
+                main.postDelayed(timeout, 1500L);
+                ctx.sendOrderedBroadcast(new Intent(MiStepDesktopLaunchBridge.ACTION)
+                                .setPackage("android").putExtra("legacySide", row),
+                        android.Manifest.permission.WRITE_SECURE_SETTINGS,
+                        new BroadcastReceiver() {
+                            @Override public void onReceive(Context context, Intent intent) {
+                                if (getResultCode() != -1)
+                                    settleLegacySidePrep(ticket, prep, false, "legacy side lease refused");
+                                else settleLegacySidePrep(ticket, prep, true, null);
+                            }
+                        }, main, 0, null, null);
+            } catch (Throwable unavailable) {
+                settleLegacySidePrep(ticket, prep, false, unavailable.toString());
+            }
+        })) settleLegacySidePrep(ticket, prep, false, "legacy side Shell queue unavailable");
+    }
+
+    private void settleLegacySidePrep(Promotion ticket, LegacySidePrep prep, boolean ok, String error) {
+        java.util.List<Consumer<Boolean>> copy = null;
+        boolean release = false;
+        synchronized (prep) {
+            if (prep.settled) return;
+            prep.settled = true;
+            prep.ok = ok;
+            prep.error = error;
+            if (prep.timeout != null) main.removeCallbacks(prep.timeout);
+            if (!prep.waiters.isEmpty()) {
+                copy = new java.util.ArrayList<>(prep.waiters);
+                prep.waiters.clear();
+            }
+            if (prep.releaseRequested) {
+                release = true;
+                prep.releaseRequested = false;
+            }
+            log("legacy takeoff zoom stage=sidePrep ok=" + ok + " uptime=" + SystemClock.uptimeMillis()
+                    + (error == null ? "" : " reason=" + error));
+        }
+        if (release) {
+            if (ticket.legacySideRequest == prep.request) ticket.legacySideRequest = null;
+            sendLegacySideRelease(prep.request);
+        }
+        if (copy != null) {
+            final java.util.List<Consumer<Boolean>> waiters = copy;
+            main.post(() -> { for (Consumer<Boolean> waiter : waiters) waiter.accept(ok); });
+        }
+    }
+
+    private void awaitLegacySidePrep(Promotion ticket, LegacySidePrep prep, LiveTask home,
+            boolean collectReveal, java.util.function.BooleanSupplier current,
+            Runnable submit, Consumer<MiStepLegacyTaskTransfer.Result> failed) {
+        Runnable resume = () -> {
+            boolean ok;
+            String error;
+            synchronized (prep) { ok = prep.ok; error = prep.error; }
+            if (!externalPromotionCurrent(ticket) || !current.getAsBoolean()) {
+                failed.accept(new MiStepLegacyTaskTransfer.Result(
+                        false, true, false, "cancelled after legacy side lease"));
+                return;
+            }
+            if (!ok) {
+                failed.accept(new MiStepLegacyTaskTransfer.Result(false, true, false,
+                        error == null ? "legacy side lease refused" : error));
+                return;
+            }
+            if (collectReveal && home != null) {
+                awaitLegacyCollectHome(home, current, submit, failed, 0);
+                return;
+            }
+            if (!executeOnShell(submit))
+                failed.accept(new MiStepLegacyTaskTransfer.Result(
+                        false, true, false, "legacy side Shell queue unavailable"));
+        };
+        boolean settled;
+        synchronized (prep) {
+            settled = prep.settled;
+            if (!settled) prep.waiters.add(ignored -> resume.run());
+        }
+        if (settled) main.post(resume);
+    }
+
+    private void sendLegacySideRelease(android.os.IBinder request) {
+        if (request == null) return;
+        try {
+            android.os.Bundle row = new android.os.Bundle();
+            row.putBinder("owner", desktopSceneOwner);
+            row.putBinder("request", request);
+            ctx.sendBroadcast(new Intent(MiStepDesktopLaunchBridge.ACTION).setPackage("android")
+                    .putExtra("legacySideRelease", row), android.Manifest.permission.WRITE_SECURE_SETTINGS);
+        } catch (Throwable ignored) { }
+    }
+
+    private void prepareLegacySide(MiStepLegacyTaskTransfer.Key task, boolean collectReveal,
+            LiveTask home, Promotion ticket, java.util.function.BooleanSupplier current,
+            Runnable submit, Consumer<MiStepLegacyTaskTransfer.Result> failed) {
+        java.util.concurrent.atomic.AtomicBoolean delivered = new java.util.concurrent.atomic.AtomicBoolean();
+        final android.os.IBinder request = new android.os.Binder();
+        if (ticket != null) ticket.legacySideRequest = request;
+        Runnable timeout = () -> {
+            if (delivered.compareAndSet(false, true))
+                failed.accept(new MiStepLegacyTaskTransfer.Result(false, true, false, "legacy side lease timed out"));
+        };
+        final android.os.Bundle row = new android.os.Bundle();
+        row.putBinder("owner", desktopSceneOwner);
+        row.putBinder("task", (android.os.IBinder) XposedHelpers.callMethod(task.token, "asBinder"));
+        row.putBinder("request", request);
+        row.putInt("taskId", task.id);
+        row.putInt("displayId", 0);
+        row.putInt("userId", task.user);
+        row.putBoolean("collectReveal", collectReveal);
+        main.postDelayed(timeout, 1500L);
+        try {
+            ctx.sendOrderedBroadcast(new Intent(MiStepDesktopLaunchBridge.ACTION).setPackage("android")
+                    .putExtra("legacySide", row), android.Manifest.permission.WRITE_SECURE_SETTINGS,
+                    new BroadcastReceiver() {
+                        @Override public void onReceive(Context context, Intent intent) {
+                            if (!delivered.compareAndSet(false, true)) return;
+                            main.removeCallbacks(timeout);
+                            if (getResultCode() != -1) {
+                                failed.accept(new MiStepLegacyTaskTransfer.Result(
+                                        false, true, false, "legacy side lease refused"));
+                                return;
+                            }
+                            if (collectReveal && home != null) {
+                                awaitLegacyCollectHome(home, current, submit, failed, 0);
+                                return;
+                            }
+                            if (!executeOnShell(submit))
+                                failed.accept(new MiStepLegacyTaskTransfer.Result(
+                                        false, true, false, "legacy side Shell queue unavailable"));
+                        }
+                    }, main, 0, null, null);
+        } catch (Throwable unavailable) {
+            main.removeCallbacks(timeout);
+            if (delivered.compareAndSet(false, true))
+                failed.accept(new MiStepLegacyTaskTransfer.Result(false, true, false, unavailable.toString()));
+        }
+    }
+
+    /** 收纳起飞前等待被预唤醒的真实 Home 进入 visible=true 并完成两帧绘制提交，消除 420ms 裸壁纸。 */
+    private void awaitLegacyCollectHome(LiveTask home, java.util.function.BooleanSupplier current,
+            Runnable submit, Consumer<MiStepLegacyTaskTransfer.Result> failed, int attempt) {
+        if (!executeOnShell(() -> {
+            if (!current.getAsBoolean()) {
+                failed.accept(new MiStepLegacyTaskTransfer.Result(
+                        false, true, false, "cancelled while awaiting Home reveal"));
+                return;
+            }
+            boolean visible = false;
+            try {
+                Object homeInfo = rootInfo(home);
+                visible = homeInfo != null && isHomeRoot(homeInfo) && mainTaskVisible(homeInfo);
+            } catch (Throwable ignored) { }
+            if (visible) {
+                final View drawingRoot = root;
+                if (drawingRoot != null && drawingRoot.isAttachedToWindow()) {
+                    // 等待 3 帧（144Hz 约 21ms）确保刚被唤醒的 Launcher 首帧完成合成，避免起飞首帧闪空白。
+                    main.post(() -> drawingRoot.postOnAnimation(() -> drawingRoot.postOnAnimation(
+                            () -> drawingRoot.postOnAnimation(() -> {
+                                if (!executeOnShell(submit))
+                                    failed.accept(new MiStepLegacyTaskTransfer.Result(
+                                            false, true, false, "legacy collect Shell queue unavailable"));
+                            }))));
+                } else {
+                    submit.run();
+                }
+                return;
+            }
+            if (attempt < 15) {
+                main.postDelayed(() -> awaitLegacyCollectHome(home, current, submit, failed, attempt + 1), 16L);
+            } else {
+                log("legacy collect Home visible wait timed out after " + attempt + " checks; continuing");
+                submit.run();
+            }
+        })) {
+            failed.accept(new MiStepLegacyTaskTransfer.Result(
+                    false, true, false, "legacy collect Home check queue unavailable"));
+        }
+    }
+
+    /** 释放 system_server 侧精确 Legacy 临时租约；成功路径排在 publishDesktopSideTasks 之后发送以防空窗。 */
+    private void releaseLegacySideLease(Promotion ticket, boolean afterPublish) {
+        if (ticket == null) return;
+        final LegacySidePrep prep = ticket.legacySidePrep;
+        if (prep != null) {
+            boolean settled;
+            synchronized (prep) {
+                settled = prep.settled;
+                if (!settled) prep.releaseRequested = true;
+            }
+            if (!settled) return;
+        }
+        final android.os.IBinder request = ticket.legacySideRequest;
+        if (request == null) return;
+        ticket.legacySideRequest = null;
+        Runnable dispatch = () -> sendLegacySideRelease(request);
+        if (afterPublish) {
+            if (!executeOnShell(dispatch)) dispatch.run();
+        } else {
+            dispatch.run();
+        }
+    }
+
     private boolean setLiveSwapInputBlocked(boolean on) {
         if (transitionInput == null) return !on;
         if (on) {
@@ -7473,6 +10244,8 @@ public final class MiStepHost {
         if (transitionInputWindow != null) return;
         View blocker = new View(ctx);
         blocker.setOnTouchListener((view, event) -> true);
+        blocker.setOnDragListener((view, event) -> contentDrag != null
+                && contentDrag.dispatchTransition(event, view));
         blocker.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         WindowManager.LayoutParams params = new WindowManager.LayoutParams();
         params.copyFrom(lp);
@@ -7620,7 +10393,7 @@ public final class MiStepHost {
                 boolean accepted = false;
                 try {
                     if (externalPromotionCurrent(ticket) && layout == geometry && livePeerBindingsCurrent(ticket)) {
-                        Object shellTransitions = XposedHelpers.getObjectField(transitions, "mTransitions");
+                        Object shellTransitions = shellTransitionsObject();
                         if (SystemClock.uptimeMillis() < zoomAnimUntil || !Boolean.TRUE.equals(
                                 ShellCompat.call(shellTransitions, "isIdle")))
                             throw new IllegalStateException("workspace or native transition still animating");
@@ -7658,15 +10431,17 @@ public final class MiStepHost {
         }));
     }
 
-    /** Paint only empty Host controls; real app buffers remain the original task surfaces. */
+    /** 空格提示只画加号，避免动画中重复绘制副格背景。 */
     private void drawLiveEmptyHints(android.graphics.Canvas canvas, MiStepLayout original,
             MiStepLayout target, int revealEmptySlots) {
-        // Match the resting side background, including gaps outside the hint bounds.
+        // The live backdrop already holds the same Gaussian wallpaper as the resting cells.
         canvas.drawColor(HyperOsStyle.topWallpaperTint(ctx));
         int outer = canvas.save();
         try {
             canvas.scale((float) wallpaperBackdrop.getWidth() / original.width,
                     (float) wallpaperBackdrop.getHeight() / original.height);
+            int color = HyperOsStyle.textSecondary(ctx);
+            android.graphics.Paint plus = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
             for (int i = 1; i < CELL_SLOT_COUNT; i++) {
                 Slot slot = slots[i];
                 boolean revealed = (revealEmptySlots & (1 << i)) != 0;
@@ -7683,24 +10458,7 @@ public final class MiStepHost {
                     try {
                         canvas.translate(rect[0], rect[1]);
                         canvas.clipRect(0, 0, rect[2] - rect[0], rect[3] - rect[1]);
-                        if (revealed) {
-                            // An occupied hint may still have its pre-wallpaper fallback.
-                            // Paint fresh empty chrome rather than revealing that dark tile.
-                            WallpaperCropDrawable empty = new WallpaperCropDrawable(wallpaperBackdrop,
-                                    original.width, original.height, rect[0], rect[1],
-                                    HyperOsStyle.topWallpaperTint(ctx));
-                            empty.setBounds(0, 0, rect[2] - rect[0], rect[3] - rect[1]);
-                            empty.draw(canvas);
-                            drawEmptyCellPlus(canvas, rect[2] - rect[0], rect[3] - rect[1],
-                                    HyperOsStyle.textSecondary(ctx), new android.graphics.Paint(
-                                            android.graphics.Paint.ANTI_ALIAS_FLAG));
-                            continue;
-                        }
-                        android.graphics.drawable.Drawable background = slot.hint.getBackground();
-                        if (background instanceof WallpaperCropDrawable) {
-                            ((WallpaperCropDrawable) background).withScreenOrigin(rect[0], rect[1],
-                                    () -> slot.hint.draw(canvas));
-                        } else slot.hint.draw(canvas);
+                        drawEmptyCellPlus(canvas, rect[2] - rect[0], rect[3] - rect[1], color, plus);
                     } finally { canvas.restoreToCount(saved); }
                 }
             }
@@ -7747,7 +10505,7 @@ public final class MiStepHost {
                 boolean accepted = false;
                 try {
                     if (externalPromotionCurrent(ticket) && layout == geometry) {
-                        Object shell = XposedHelpers.getObjectField(transitions, "mTransitions");
+                        Object shell = shellTransitionsObject();
                         if (SystemClock.uptimeMillis() < zoomAnimUntil || !Boolean.TRUE.equals(
                                 ShellCompat.call(shell, "isIdle")))
                             throw new IllegalStateException("workspace or native transition still animating");
@@ -7865,12 +10623,15 @@ public final class MiStepHost {
                     if (pending != null) pending.failed("WMS finish replay parcel unreadable");
                     return;
                 }
-                if (pending == null || intent == null
+            if (pending == null || intent == null
                         || !LiveSwapZoomProtocol.ACK.equals(intent.getAction())
                         || intent.getLongExtra(LiveSwapZoomProtocol.GENERATION, -1L)
                                 != pending.expected.generation) {
-                    LiveSwapZoom.closeReplay(replay); return;
-                }
+                LiveSwapZoom.closeReplay(replay); return;
+            }
+                log("legacy flip zoom stage=ack gen=" + pending.expected.generation + " committed="
+                        + intent.getBooleanExtra(LiveSwapZoomProtocol.COMMITTED, false) + " uptime="
+                        + SystemClock.uptimeMillis());
                 if (!livePromotionBound(pending.ticket)) {
                     LiveSwapZoom.closeReplay(replay);
                     pending.failed("live zoom ticket changed before WMS commit");
@@ -7912,6 +10673,8 @@ public final class MiStepHost {
             zoomAnimUntil = SystemClock.uptimeMillis() + LiveSwapZoomProtocol.REQUEST_TIMEOUT_MS;
             ticket.liveZoomGuardUntil = zoomAnimUntil;
             long issuedAt = System.currentTimeMillis();
+            log("legacy flip zoom stage=send gen=" + target.generation + " scale=" + target.scale
+                    + " x=" + target.x + " y=" + target.y + " uptime=" + SystemClock.uptimeMillis());
             // ZOOM64 renews the WM lease itself. Ordinary transports would eagerly
             // reset the leashes while they still belong to the animation parent.
             // Publish their steady tuple only after the native finish commits.
@@ -8043,6 +10806,9 @@ public final class MiStepHost {
         }
         Slot slot = ticket.slot;
         if (result.sideOwned) {
+            // 翻边落位事务已提交：焦点请求前即释放状态栏租约开始柔和淡入，
+            // 不再等 focus 回调串行结束；finish() 幂等，后续原调用保留作兜底。
+        if (ticket.nativeFlip) statusBar.finish(ticket);
             // Facade has retired B and bound the same controller to A already.
             // Clear only the old logical slot; never adopt/relaunch A a second time.
             ownedTasks.remove(ticket.token);
@@ -8066,6 +10832,8 @@ public final class MiStepHost {
                 restoreLiveSwapVisual(ticket);
                 statusBar.finish(ticket);
                 publishDesktopSideTasks();
+                if (ticket.legacySideRequest != null) releaseLegacySideLease(ticket, true);
+                if (result.rolesConfirmed) confirmContentDragPromotion(ticket);
                 log("single native swap roles settled main=" + ticket.taskId + " side="
                         + slot.taskId + " animated=" + result.succeeded + " error=" + result.error);
                 finishPendingSuspend();
@@ -8103,12 +10871,7 @@ public final class MiStepHost {
             ticket.handoffAttempted = ticket.handoffComplete = true;
             ownedTasks.remove(ticket.token);
             clearSlot(slot);
-            finishPromotionFocus(ticket, () -> {
-                if (promotion != ticket || ticket.cancelled) return;
-                restoreLiveSwapVisual(ticket);
-                statusBar.finish(ticket);
-                completeHomePromotion(ticket);
-            }, 0);
+            finishPromotionFocus(ticket, () -> completeHomePromotion(ticket), 0);
         } else {
             boolean original = result.sideOwned && result.rolesConfirmed
                     && controllerOwns(slot, ticket.taskId, ticket.token) && mayWriteSideSurface(slot);
@@ -8263,8 +11026,8 @@ public final class MiStepHost {
         // Side roots must remain above the opaque main task in WM's visibility traversal.
         // Their surfaces stay inside their TaskViews and do not cover the main area.
         for (Object sideToken : ticket.otherSideTokens) {
-            XposedHelpers.callMethod(wct, "setForceTranslucent", sideToken, true);
-            XposedHelpers.callMethod(wct, "setAlwaysOnTop", sideToken, true);
+            roleWct(wct, "setForceTranslucent", sideToken, true, ticket.slot);
+            roleWct(wct, "setAlwaysOnTop", sideToken, true, ticket.slot);
             XposedHelpers.callMethod(wct, "setFocusable", sideToken, true);
             XposedHelpers.callMethod(wct, "reorder", sideToken, true);
         }
@@ -8281,25 +11044,22 @@ public final class MiStepHost {
                 wct, "setDisablePip", token, false);
         ShellCompat.transaction(XposedHelpers.getObjectField(ticket.slot.controller, "mTaskOrganizer"),
                 wct, "setDisableLaunchAdjacent", token, false);
-        XposedHelpers.callMethod(wct, "setAlwaysOnTop", token, false);
+        roleWct(wct, "setAlwaysOnTop", token, false, ticket.slot);
         XposedHelpers.callMethod(wct, "setFocusable", token, true);
         if (ticket.slot.index == SLOT_TOP) {
             XposedHelpers.callMethod(wct, "setAppBounds", token, (Object) null);
             XposedHelpers.callMethod(wct, "setScreenSizeDp", token, 0, 0);
             XposedHelpers.callMethod(wct, "setSmallestScreenWidthDp", token, 0);
-            XposedHelpers.callMethod(wct, "setDensityDpi", token, 0);
+            roleWct(wct, "setDensityDpi", token, 0, ticket.slot);
         }
         // Keep the actual desktop/app below visible while the returning live surface is small.
         // Surface scaling alone does not prevent WM from occluding that underlying task.
-        XposedHelpers.callMethod(wct, "setForceTranslucent", token,
-                ticket.liveMainReveal || ticket.restoreMainOpacityAfterHandoff);
+        roleWct(wct, "setForceTranslucent", token,
+                ticket.liveMainReveal || ticket.restoreMainOpacityAfterHandoff, ticket.slot);
         ShellCompat.transaction(XposedHelpers.getObjectField(ticket.slot.controller, "mTaskOrganizer"),
                 wct, "setTaskTrimmableFromRecents", token, true);
-        Object owner = XposedHelpers.getObjectField(ticket.slot.controller, "mCaptionInsetsOwner");
-        if (owner != null) {
-            XposedHelpers.callMethod(wct, "removeInsetsSource", token, owner, 0,
-                    android.view.WindowInsets.Type.captionBar());
-        }
+        ShellCompat.removeTaskViewCaptionInsets(
+                wct, token, ticket.slot.controller, android.view.WindowInsets.Type.captionBar());
     }
 
     private void resetTaskMatrix(Object leash) throws Exception {
@@ -8330,7 +11090,7 @@ public final class MiStepHost {
                         || (retainedReturn && isSideToken(ticket.token) && !returnTicketCurrent(ticket))) return;
                 Object wct=Class.forName("android.window.WindowContainerTransaction")
                         .getDeclaredConstructor().newInstance();
-                XposedHelpers.callMethod(wct,"setForceTranslucent",ticket.token,false);
+                roleWct(wct, "setForceTranslucent", ticket.token, false, ticket.slot);
                 if (applyWct(operation, wct)) ticket.restoreMainOpacityAfterHandoff = false;
                 else log(operation + " not committed task=" + ticket.taskId);
             } catch(Throwable error) {log(operation + ": " + error);}
@@ -8393,7 +11153,16 @@ public final class MiStepHost {
                 TopTaskReturnPolicy.RevealFrame initial=staged!=null
                         ? staged : TopTaskReturnPolicy.RevealFrame.FULL;
                 // Prepare every surface operation before changing listener ownership.
-                XposedHelpers.callMethod(area, "reparentToDisplayArea", 0, canonical, tx);
+                try {
+                    XposedHelpers.callMethod(area, "reparentToDisplayArea", 0, canonical, tx);
+                } catch (Throwable unavailable) {
+                    // MIUI14 V9.18 的 RootTaskDisplayAreaOrganizer 没有现代
+                    // reparentToDisplayArea(int, SurfaceControl, Transaction) 重载。
+                    // 后台归还在 legacy transfer 已把 canonical 交给 display area 的
+                    // fullscreen owner，这里只需按原父层 hide；前台升主仍必须报错。
+                    if (!ticket.background) throw unavailable;
+                    log("background handoff: reparent unavailable; canonical already transfer-owned: " + unavailable);
+                }
                 XposedHelpers.callMethod(tx, "setMatrix", canonical,
                         initial.scaleX, 0f, 0f, initial.scaleY);
                 XposedHelpers.callMethod(tx, "setPosition", canonical, initial.x, initial.y);
@@ -8420,8 +11189,8 @@ public final class MiStepHost {
                 boolean waitForCommit = ticket.restoreMainOpacityAfterHandoff;
                 if (waitForCommit) {
                     try {
-                        XposedHelpers.callMethod(tx, "addTransactionCommittedListener", (Executor) main::post,
-                                (Runnable) () -> restoreRetainedMainOpacityAfterHandoff(ticket));
+                        MiStepTransactionCommit.add(tx, (Executor) main::post,
+                                () -> restoreRetainedMainOpacityAfterHandoff(ticket));
                     } catch (Throwable unavailable) {
                         waitForCommit = false;
                     }
@@ -8540,15 +11309,24 @@ public final class MiStepHost {
         traceSwapEvent("Home-cover-and-focus-confirmed");
         ticket.cancelled = true;
         promotion = null;
-        resumeNotificationLaunch(ticket);
-        coveredHome = new HomeTaskReturn(ticket.taskId, ticket.token,
-                ticket.homeBeforeCover.id, ticket.homeBeforeCover.token);
+        if (ticket.nativeHome) {
+            // 先结束 Shell 交接再更新空格，否则可见性门禁会留下旧 TaskView 的挖孔。
+            restoreLiveSwapVisual(ticket);
+            statusBar.finish(ticket);
+        } else {
+            resumeNotificationLaunch(ticket);
+        }
+        if (ticket.homeBeforeCover != null) {
+            coveredHome = new HomeTaskReturn(ticket.taskId, ticket.token,
+                    ticket.homeBeforeCover.id, ticket.homeBeforeCover.token);
+        }
         releaseCompactSnapshot(ticket);
         finishSwapPreview(ticket, 0L);
         // Home and main geometry remain anchored. Only side owner positions change;
         // their controllers, task tokens and window/input state travel together.
         compactCells();
         if (root != null) root.requestLayout();
+        confirmContentDragPromotion(ticket);
         log("home promotion confirmed task=" + ticket.taskId + "; side gap compacted");
         finishPendingSuspend();
     }
@@ -8633,6 +11411,14 @@ public final class MiStepHost {
     private void failPromotion(Promotion ticket, String reason) {
         traceSwapEvent("promotion-failure");
         if (promotion != ticket || ticket.cancelled) return;
+        if (ticket.legacyTransfer) {
+            ticket.cancelRequested = true;
+            log("legacy handoff cancellation requested: " + reason);
+            if (!ticket.legacyTransferRunning) {
+                deliverLegacyResult(ticket, new MiStepLegacyTaskTransfer.Result(false, true, false, reason));
+            }
+            return;
+        }
         if (ticket.nativeSwap) {
             requestLiveSwapCancellation(ticket, reason);
             return;
@@ -8686,8 +11472,8 @@ public final class MiStepHost {
                 XposedHelpers.callMethod(rollback, "setWindowingMode", ticket.token, 6);
                 XposedHelpers.callMethod(rollback, "setBounds", ticket.token, logicalBounds(slot));
                 applyTopConfiguration(rollback, ticket.token, slot);
-                XposedHelpers.callMethod(rollback, "setForceTranslucent", ticket.token, true);
-                XposedHelpers.callMethod(rollback, "setAlwaysOnTop", ticket.token, true);
+                roleWct(rollback, "setForceTranslucent", ticket.token, true, slot);
+                roleWct(rollback, "setAlwaysOnTop", ticket.token, true, slot);
                 XposedHelpers.callMethod(rollback, "setFocusable", ticket.token, true);
                 applyWct("swap-rollback-same-task", rollback);
                 slot.promoting = false;
@@ -8706,6 +11492,7 @@ public final class MiStepHost {
     }
 
     private void clearSlot(Slot slot) {
+        cancelSideLaunchPop(slot, false);
         if(slot.index==SLOT_TOP && topTaskState.owner()!=null) {
             topTaskState.release(topTaskState.owner(),false); topOriginalSlot=null;
         }
@@ -8755,11 +11542,17 @@ public final class MiStepHost {
         Slot[] current = slots;
         return root != null && sInstance == this && slot.index > 0
                 && slot.index < current.length && current[slot.index] == slot
-                && (slot.index == SLOT_TOP || slot.index < CELL_SLOT_COUNT || slot.sideRow >= 0);
+                && (slot.index == SLOT_TOP || slot.index < CELL_SLOT_COUNT || slot.sideRow >= 0
+                        || (slot.occupied && fixedCellOutsideLayout(slot)));
+    }
+
+    /** The tablet's fourth fixed cell keeps its task binding when portrait has only three cells. */
+    private boolean fixedCellOutsideLayout(Slot slot) {
+        return slot.sideRow < 0 && slot.index == MiStepLayout.MAX_CELL_COUNT && slot.index >= CELL_SLOT_COUNT;
     }
 
     private boolean canRender(Slot slot) {
-        return isActive(slot) && (slot.sideRow < 0 || slot.sidePrepared)
+        return isActive(slot) && !fixedCellOutsideLayout(slot) && (slot.sideRow < 0 || slot.sidePrepared)
                 && !slot.parked && screenOn && !keyguardLocked
                 && (scene == ACTIVE || scene == RESUMING)
                 && root.getVisibility() == View.VISIBLE;
@@ -8776,7 +11569,7 @@ public final class MiStepHost {
             Object current = XposedHelpers.getObjectField(slot.controller, "mTaskToken");
             if (info != null) {
                 ComponentName base = (ComponentName) XposedHelpers.getObjectField(info, "baseActivity");
-                if (base != null && "com.miui.home".equals(base.getPackageName())) return false;
+                if (base != null && HomePackages.isHome(base.getPackageName())) return false;
             }
             return info != null && current != null
                     && XposedHelpers.getIntField(info, "taskId") == taskId
@@ -9032,8 +11825,8 @@ public final class MiStepHost {
             XposedHelpers.callMethod(wct, "setWindowingMode", slot.taskToken, 6);
             XposedHelpers.callMethod(wct, "setBounds", slot.taskToken, logicalBounds(slot));
             applyTopConfiguration(wct, slot.taskToken, slot);
-            XposedHelpers.callMethod(wct, "setForceTranslucent", slot.taskToken, true);
-            XposedHelpers.callMethod(wct, "setAlwaysOnTop", slot.taskToken, true);
+            roleWct(wct, "setForceTranslucent", slot.taskToken, true, slot);
+            roleWct(wct, "setAlwaysOnTop", slot.taskToken, true, slot);
             XposedHelpers.callMethod(wct, "setFocusable", slot.taskToken, true);
             XposedHelpers.callMethod(wct, "setHidden", slot.taskToken, false);
             XposedHelpers.callMethod(wct, "reorder", slot.taskToken, true);
@@ -9104,13 +11897,14 @@ public final class MiStepHost {
 
     private void launchIntoSlot(final int slotIndex, Intent launch, String label) {
         final Slot slot = slots[slotIndex];
-        if (!isActive(slot) || slot.view == null || slot.launching || slot.promoting || promotion != null) {
+        if (!isActive(slot) || fixedCellOutsideLayout(slot) || slot.view == null
+                || slot.launching || slot.promoting || promotion != null) {
             log("launchIntoSlot " + slotIndex + ": no view");
             return;
         }
         final String pkg = launch.getComponent() != null
                 ? launch.getComponent().getPackageName() : launch.getPackage();
-        if (pkg == null || "com.miui.home".equals(pkg)) return;
+        if (pkg == null || HomePackages.isHome(pkg)) return;
         for (Slot other : slots) {
             if (other != slot && pkg.equals(other.pkg)
                     && (other.launching || sideTaskMatchesEntry(other, currentUserId(), launch.getComponent()))) {
@@ -9127,13 +11921,31 @@ public final class MiStepHost {
     }
 
     private void chooseExistingOrLaunch(Slot slot, Intent launch, String label, String pkg) {
-        if (!isActive(slot) || scene != ACTIVE) return;
+        if (!isActive(slot) || scene != ACTIVE) { cancelSideLaunchPop(slot, true); return; }
         slot.launching = true;
         if (!executeOnShell(() -> {
             try {
                 LiveTask existing = findPackageTask(pkg, launch.getComponent());
+                LiveTask currentMain = null;
+                try { currentMain = findMainTask(); } catch (Throwable ignored) { }
+                final boolean mainCollision = existing != null && currentMain != null
+                        && existing.id == currentMain.id && existing.token.equals(currentMain.token);
                 main.post(() -> {
-                    if (!isActive(slot) || scene != ACTIVE) { slot.launching = false; return; }
+                    if (!isActive(slot) || scene != ACTIVE) {
+                        slot.launching = false; cancelSideLaunchPop(slot, true); return;
+                    }
+                    if (mainCollision) {
+                        // 快捷栏同包应用 == 当前主区任务：不能把主任务搬进副格后留下空主区。
+                        slot.launching = false;
+                        cancelSideLaunchPop(slot, true);
+                        log("launch into slot rejected: application is the current main task=" + existing.id);
+                        android.widget.Toast.makeText(ctx, "该应用已在主区显示，请直接使用主区",
+                                android.widget.Toast.LENGTH_SHORT).show();
+                        finishPendingSuspend();
+                        return;
+                    }
+                    // beta53：只有 launchIntoSlot 的两条直接打开路径（冷启动/后台接管）才挂起首帧中心放大。
+                    armSideLaunchPop(slot);
                     if (existing == null) {
                         startSlot(slot, launch, label);
                     } else {
@@ -9146,14 +11958,16 @@ public final class MiStepHost {
                     }
                 });
             } catch (Throwable error) {
-                main.post(() -> { slot.launching = false; log("choose task stopped: " + error);
-                    finishPendingSuspend(); });
+                main.post(() -> { slot.launching = false; cancelSideLaunchPop(slot, true);
+                    log("choose task stopped: " + error); finishPendingSuspend(); });
             }
-        })) { slot.launching = false; log("no Shell queue for selection"); }
+        })) { slot.launching = false; cancelSideLaunchPop(slot, true); log("no Shell queue for selection"); }
     }
 
     private void startSlot(final Slot slot, Intent launch, String label) {
-        if (!isActive(slot) || scene != ACTIVE || slot.promoting) { slot.launching = false; return; }
+        if (!isActive(slot) || scene != ACTIVE || slot.promoting) {
+            slot.launching = false; cancelSideLaunchPop(slot, true); return;
+        }
         final int index = slot.index;
         resetIdleTaskView(slot);
         prepareCellSurface(slot);
@@ -9166,20 +11980,18 @@ public final class MiStepHost {
         // v0.9：任务一律按"整屏手机"起（1080×2460），完整 UI 不受窗口最小宽限制；
         // 显示时用矩阵缩放塞进格子（官方Mi Step的等比缩小语义）。
         Rect rect = new Rect(0, 0, screenW, screenH);
-        ActivityOptions creator = ActivityOptions.makeBasic()
-                .setPendingIntentCreatorBackgroundActivityStartMode(
-                        visibleHostBackgroundStartMode());
+        ActivityOptions creator = ActivityOptionsCompat.allowPendingIntentBackgroundStart(
+                ActivityOptions.makeBasic(), true);
         PendingIntent pi = PendingIntent.getActivity(ctx, 1000 + index, launch,
                 PendingIntent.FLAG_IMMUTABLE, creator.toBundle());
-        ActivityOptions options = ActivityOptions.makeBasic()
-                .setPendingIntentBackgroundActivityStartMode(
-                        visibleHostBackgroundStartMode());
+        ActivityOptions options = ActivityOptionsCompat.allowPendingIntentBackgroundStart(
+                ActivityOptions.makeBasic(), false);
         callHidden(options, "setLaunchWindowingMode", 6);          // WINDOWING_MODE_MULTI_WINDOW
         callHidden(options, "setRemoveWithTaskOrganizer", Boolean.FALSE);
         try {
             Method start = findStartActivity(slot.view.getClass());
             if (start == null) {
-                slot.launching = false;
+                slot.launching = false; cancelSideLaunchPop(slot, true);
                 log("startSlot " + index + ": startActivity not found");
                 return;
             }
@@ -9190,6 +12002,7 @@ public final class MiStepHost {
                 if (launchCurrentSlot == slot) {
                     launchCurrentSlot = null;
                     slot.launching = false;
+                    cancelSideLaunchPop(slot, true);
                     log("launch watchdog fired slot=" + index + " label=" + label);
                     finishPendingSuspend();
                 }
@@ -9197,17 +12010,10 @@ public final class MiStepHost {
             log("startActivity slot=" + index + " label=" + label
                     + " pkg=" + launch.getPackage() + " rect=" + rect);
         } catch (Throwable t) {
-            slot.launching = false;
+            slot.launching = false; cancelSideLaunchPop(slot, true);
             log("startSlot " + index + " FAILED: " + t);
             XposedBridge.log(t);
         }
-    }
-
-    private static int visibleHostBackgroundStartMode() {
-        // API 36 adds ALLOW_IF_VISIBLE = 4. API 35 uses the older explicit opt-in;
-        // startSlot requires the visible ACTIVE workspace before creating a PI.
-        return Build.VERSION.SDK_INT >= 36 ? 4
-                : ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED;
     }
 
     private static void callHidden(Object target, String name, Object... args) {
@@ -9235,8 +12041,7 @@ public final class MiStepHost {
     private Object makeListener(final int slotIndex) {
         final Slot owner = slots[slotIndex];
         try {
-            Class<?> iface = XposedHelpers.findClass(
-                    "com.android.wm.shell.taskview.TaskView$Listener", ctx.getClassLoader());
+            Class<?> iface = ShellCompat.taskViewListenerClass(ctx.getClassLoader());
             return Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[]{iface},
                     new InvocationHandler() {
                         @Override
@@ -9251,14 +12056,19 @@ public final class MiStepHost {
                                     final Object info = args[0];
                                     postForSlot(owner, s -> onTaskInfo(s.index, info));
                                 } else if ("onTaskVisibilityChanged".equals(name)
-                                        && args != null && args.length >= 2) {
-                                    final int taskId = (Integer) args[0];
-                                    final boolean visible = (Boolean) args[1];
-                                    postForSlot(owner, s -> onTaskVisibility(s.index, taskId, visible));
-                                } else if ("onTaskRemovalStarted".equals(name)
                                         && args != null && args.length >= 1) {
-                                    final int taskId = (Integer) args[0];
-                                    postForSlot(owner, s -> onTaskRemovalStarted(s.index, taskId));
+                                    final boolean visible = (Boolean) args[args.length >= 2 ? 1 : 0];
+                                    postForSlot(owner, s -> {
+                                        // OS1 省略了 ID。等前一个 onTaskCreated 在主线程完成绑定。
+                                        int taskId = args.length >= 2 ? (Integer) args[0] : s.taskId;
+                                        if (taskId >= 0) onTaskVisibility(s.index, taskId, visible);
+                                    });
+                                } else if ("onTaskRemovalStarted".equals(name)) {
+                                    postForSlot(owner, s -> {
+                                        int taskId = args == null || args.length == 0
+                                                ? s.taskId : (Integer) args[0];
+                                        if (taskId >= 0) onTaskRemovalStarted(s.index, taskId);
+                                    });
                                 } else if ("onInitialized".equals(name)) {
                                     log("listener#onInitialized slot=" + owner.index);
                                     postForSlot(owner, s -> { updateHint(s); setWorkspaceAlpha(workspaceAlpha); });
@@ -9284,7 +12094,34 @@ public final class MiStepHost {
         if (token == null || !controllerOwns(slot, taskId, token)) return;
         bindTask(slot, taskId, token);
         slot.occupied = true;
-        slot.launching = false;
+        if (slotIndex == SLOT_MAIN) {
+            slot.launching = false;
+        } else if (slot.launching) {
+            // 副格快捷启动：先保留 launching，等 onTaskInfo 证实 running && mode6 && visible
+            // 后才允许补位/迁移 owner；420ms 内无可见回调再释放，避免永久卡住。
+            final long epoch = slot.taskEpoch;
+            main.postDelayed(() -> {
+                if (isActive(slot) && slot.taskEpoch == epoch && slot.taskId == taskId && slot.launching) {
+                    slot.launching = false;
+                    log("side launch admission timeout; release gate task=" + taskId);
+                    if (slot.launchPopPending) {
+                        Object popLeash = getSurfaceField(slot.controller, "mTaskLeash");
+                        if (slot.occupied && slot.windowMode == 6 && popLeash != null) {
+                            slot.launchPopDeferCompact = true;
+                            startSideLaunchPop(slot, 0);
+                            if (!slot.launchPopPending) {
+                                slot.launchPopDeferCompact = false;
+                                compactCellsAfterCollection();
+                            }
+                        } else {
+                            cancelSideLaunchPop(slot, true);
+                            compactCellsAfterCollection();
+                        }
+                    } else compactCellsAfterCollection();
+                    finishPendingSuspend();
+                }
+            }, 420L);
+        }
         if (slot == launchCurrentSlot) {
             launchCurrentSlot = null;
         }
@@ -9362,6 +12199,19 @@ public final class MiStepHost {
             if (running) {
                 // Wait for the native leash first. Early bounds writes can interrupt prepareOpen.
                 reapplyScale(slot);
+            }
+            if (slotIndex > SLOT_MAIN && running && visible && mode == 6 && slot.launching) {
+                slot.launching = false;
+                log("side launch admitted visible mode6 task=" + taskId + " slot=" + slotIndex);
+                if (slot.launchPopPending) {
+                    slot.launchPopDeferCompact = true;
+                    startSideLaunchPop(slot, 0);
+                    if (!slot.launchPopPending) {
+                        slot.launchPopDeferCompact = false;
+                        main.post(this::compactCellsAfterCollection);
+                    }
+                } else main.post(this::compactCellsAfterCollection);
+                finishPendingSuspend();
             }
             if (running && slotIndex > SLOT_MAIN && mode == 6 && surfaceGeometryChanged) {
                 scheduleSideSurfaceRestore(slot, taskId, token, slot.taskEpoch, sceneEpoch);
@@ -9445,7 +12295,7 @@ public final class MiStepHost {
         if (scene != ACTIVE || promotion != null || transferBusy || cellMotion != null || root == null) return result;
         try {
             MiStepLiveSwapSession.ShellBackend backend = new MiStepLiveSwapSession.ShellBackend(
-                    XposedHelpers.getObjectField(transitions, "mTransitions"), ctx.getClassLoader());
+                    shellTransitionsObject(), ctx.getClassLoader());
             backend.assertShellThread();
             for (Object change : (java.util.List<?>) XposedHelpers.callMethod(info, "getChanges")) {
                 if ((Integer) XposedHelpers.callMethod(change, "getMode") != 2) continue;
@@ -9730,7 +12580,7 @@ public final class MiStepHost {
     }
 
     private void scheduleSideVisibilityRepair(Slot slot, boolean warming) {
-        if (!warming && !presentsSlot(slot)) return;
+        if (!warming && !presentsSlot(slot) && !keepsOffscreenSideAlive(slot)) return;
         if (!canRender(slot) || scene != ACTIVE || !screenOn || keyguardLocked
                 || slot.promoting || slot.launching
                 || slot.frozen || !slot.occupied || slot.taskVisible || slot.reassertPending) return;
@@ -9762,15 +12612,14 @@ public final class MiStepHost {
                             .getDeclaredConstructor().newInstance();
                     int count = 0;
                     for (Slot side : slots) {
-                        if ((!presentsSlot(side) && (!warming || side != slot))
+                        if (((!presentsSlot(side) && !keepsOffscreenSideAlive(side)) && (!warming || side != slot))
                                 || !canRender(side) || side.promoting || side.launching || side.frozen
                                 || !side.occupied || !controllerOwns(side, side.taskId, side.taskToken)) continue;
                         Object core = null;
                         for (Object info : roots) if (new LiveTask(side).matches(info)) { core = info; break; }
                         if (!ordinaryRoot(core, 6)) continue;
                         XposedHelpers.callMethod(wct, "setHidden", side.taskToken, false);
-                        XposedHelpers.callMethod(wct, "setForceTranslucent", side.taskToken, true);
-                        XposedHelpers.callMethod(wct, "setAlwaysOnTop", side.taskToken, true);
+                        roleWct(wct, "setForceTranslucent", side.taskToken, true, side);
                         XposedHelpers.callMethod(wct, "setFocusable", side.taskToken,
                                 side.sideRow < 0 || side.sideShown);
                         XposedHelpers.callMethod(wct, "reorder", side.taskToken, true);
@@ -9780,10 +12629,10 @@ public final class MiStepHost {
                     boolean applied = applyWct("retain-side-order", wct);
                     if (applied) {
                         for (Slot side : slots) {
-                            if ((presentsSlot(side) || (warming && side == slot))
+                            if ((presentsSlot(side) || keepsOffscreenSideAlive(side) || (warming && side == slot))
                                     && canRender(side) && side.occupied && !side.promoting && !side.frozen
                                     && controllerOwns(side, side.taskId, side.taskToken))
-                                XposedHelpers.callMethod(transitions, "setTaskViewVisible", side.controller, true);
+                                ShellCompat.setTaskViewVisible(transitions, side.controller, true);
                         }
                     }
                     log("side order repair kept live tasks=" + count + " foreground=" + foreground
@@ -9804,12 +12653,16 @@ public final class MiStepHost {
             int count = 0;
             java.util.List<RenderBinding> frames = new java.util.ArrayList<>();
             for (Slot side : slots) {
-                if (side.index <= SLOT_MAIN || !presentsSlot(side) || !canRender(side) || !side.occupied
+                // 包括副格滚动后离屏的已保留 owner：它们不在 presentsSlot() 的可见行内，
+                // 但 native root 可能仍 hidden；setTaskViewVisible 对离屏 TaskView 安全且幂等。
+                if (side.index <= SLOT_MAIN
+                        || (!legacyTaskView(side) && !presentsSlot(side) && !keepsOffscreenSideAlive(side))
+                        || !canRender(side) || !side.occupied
                         || (side.index==SLOT_TOP && !topFace) || side.parked || side.promoting || side.launching || side.frozen
                         || side.controller == null
                         || !controllerOwns(side, side.taskId, side.taskToken)) continue;
                 try {
-                    XposedHelpers.callMethod(transitions, "setTaskViewVisible", side.controller, true);
+                    ShellCompat.setTaskViewVisible(transitions, side.controller, true);
                     Object leash = getSurfaceField(side.controller, "mTaskLeash");
                     Object parent = getSurfaceField(side.controller, "mSurfaceControl");
                     if (leash != null && parent != null && leash != parent)
@@ -9824,9 +12677,6 @@ public final class MiStepHost {
                 try {
                     tx = Class.forName("android.view.SurfaceControl$Transaction")
                             .getDeclaredConstructor().newInstance();
-                    // setTaskViewVisible is a no-op for an already-visible task.
-                    // A rotation finish can still have returned its canonical leash
-                    // to the display. Restore the owned parent and geometry together.
                     appendRetainedSurfaces(tx, frames);
                     XposedHelpers.callMethod(tx, "apply");
                 } catch (Throwable error) {
@@ -9846,7 +12696,7 @@ public final class MiStepHost {
 
     private boolean visibilityRepairCurrent(Slot slot, long epoch, long binding, int id, Object token,
             boolean warming) {
-        return (warming || presentsSlot(slot)) && canRender(slot) && scene == ACTIVE
+        return (warming || presentsSlot(slot) || keepsOffscreenSideAlive(slot)) && canRender(slot) && scene == ACTIVE
                 && !slot.promoting && !slot.launching && !slot.frozen
                 && sceneEpoch == epoch && slot.taskEpoch == binding && slot.taskId == id
                 && token != null && token.equals(slot.taskToken);
@@ -9979,7 +12829,7 @@ public final class MiStepHost {
         try {
             Object wct = Class.forName("android.window.WindowContainerTransaction")
                     .getDeclaredConstructor().newInstance();
-            XposedHelpers.callMethod(wct, "setForceTranslucent", slot.taskToken, true);
+            roleWct(wct, "setForceTranslucent", slot.taskToken, true, slot);
             XposedHelpers.callMethod(wct, "setBounds", slot.taskToken,
                     logicalBounds(slot));
             applyTopConfiguration(wct, slot.taskToken, slot);
@@ -10008,12 +12858,23 @@ public final class MiStepHost {
 
     /** 统一施加"缩放 + 归位"：leash 需要 setPosition(0,0)，容器表面不能动位置。 */
     private boolean applyScaleTransform(Slot slot, Object sc) {
+        if (MiStepLiveSwapGuard.isGuardedSurface(sc)) {
+            log("live swap zoom guard blocked applyScaleTransform slot=" + slot.index + " task=" + slot.taskId);
+            return false;
+        }
         if (holdsLiveFlipZoom() || !canRender(slot) || slot.promoting || !mayWriteSideSurface(slot)) return false;
         float k = scaleFor(slot);
         Object tx = null;
         try {
             tx = Class.forName("android.view.SurfaceControl$Transaction")
                     .getDeclaredConstructor().newInstance();
+            if (slot.launchPopPending || slot.launchPopAnimator != null) {
+                // beta53：动画期间 onTaskInfo/心跳/300ms 重试只能重发当前动画帧，绝不打断或覆写。
+                writeSideLaunchPopTransform(tx, slot, sc, slot.launchPopFactor, slot.launchPopAlpha);
+                appendSlotViewport(tx, slot);
+                XposedHelpers.callMethod(tx, "apply");
+                return true;
+            }
             if (slot.scaleOnLeash) {
                 XposedHelpers.callMethod(tx, "setPosition", sc, 0f, 0f);
                 // v1.1.3：视口也要对齐 —— 只缩不放位置会"比例对但只显示一部分"（真机反馈）。
@@ -10025,6 +12886,9 @@ public final class MiStepHost {
                 }
             }
             XposedHelpers.callMethod(tx, "setMatrix", sc, k, 0f, 0f, k);
+            // beta53 保护性补写：取消/兜底路径绝不留半透明任务或半缩放底板。
+            XposedHelpers.callMethod(tx, "setAlpha", sc, 1f);
+            resetCellBackgroundTransform(tx, slot);
             appendSlotViewport(tx, slot);
             XposedHelpers.callMethod(tx, "apply");
             return true;
@@ -10040,7 +12904,8 @@ public final class MiStepHost {
     private boolean mayWriteSideSurface(Slot slot) {
         if(slot!=null && slot.index==SLOT_TOP && !topFace
                 && (topRoll==null || !topRoll.rolling()))return false;
-        if (slot == null || slot.windowMode != 6 || slot.controller == null) return false;
+        if (slot == null || fixedCellOutsideLayout(slot)
+                || slot.windowMode != 6 || slot.controller == null) return false;
         PendingSidePromotion pending = slot.pendingSidePromotion;
         if (pending != null && pending.desktopLaunch) return false;
         try {
@@ -10149,6 +13014,270 @@ public final class MiStepHost {
         return null;
     }
 
+    // ---------------------------------------------------------------- beta53：应用直接打开到副格 · 中心放大
+
+    /** 挂起意图：仅 launchIntoSlot 的两条子路径（冷启动/接管）会调用，主屏收纳等不经过此处。 */
+    private void armSideLaunchPop(Slot slot) {
+        if (slot == null) return;
+        if (!SideLaunchZoomGeometry.shouldAnimate(slot.index, SLOT_MAIN, SLOT_TOP, false,
+                scene == ACTIVE, android.animation.ValueAnimator.areAnimatorsEnabled())) return;
+        cancelSideLaunchPop(slot, false);
+        slot.launchPopPending = true;
+        slot.launchPopDeferCompact = false;
+        slot.launchPopGeneration++;
+        slot.launchPopFactor = SideLaunchZoomGeometry.START_SCALE;
+        slot.launchPopAlpha = 0f;
+    }
+
+    /** Z=-100 的单格雾面底板：只覆盖 slot.rect 与副格视口的交集，不碰 6px 主副缝。 */
+    private void beginSideLaunchPopBackdrop(Slot slot) {
+        if (slot == null || slot.launchPopBackdrop != null || root == null || layout == null
+                || slot.rect == null || wallpaperBackdrop == null || wallpaperBackdrop.isRecycled()) return;
+        Rect clip = new Rect(slot.rect[0], slot.rect[1], slot.rect[2], slot.rect[3]);
+        Rect viewport = sideViewportBounds();
+        if (!Rect.intersects(clip, viewport)) {
+            log("side launch zoom pop backdrop skipped: outside viewport slot=" + slot.index);
+            return;
+        }
+        Rect fullCell = new Rect(clip);
+        if (!clip.intersect(viewport)) return;
+        try {
+            MiStepLiveBackdrop backdrop = MiStepLiveBackdrop.create(liveHostRootSurface(), wallpaperBackdrop,
+                    screenW, screenH, clip, clip,
+                    canvas -> drawSingleSlotLaunchBackdrop(canvas, clip, fullCell), MiStepHost::log);
+            if (backdrop == null) return;
+            slot.launchPopBackdrop = backdrop;
+            // 只托管 hint；严禁传入 sideBackingViews[slot.index]（它涵盖 6px 主副缝且会与底板双 '+' 重叠）。
+            slot.launchPopLease = new LiveSwapVisualLease(null, slot.hint);
+            log("side launch zoom pop backdrop slot=" + slot.index);
+        } catch (Throwable error) {
+            log("side launch zoom pop backdrop skipped slot=" + slot.index + ": " + error);
+        }
+    }
+
+    private void drawSingleSlotLaunchBackdrop(android.graphics.Canvas canvas, Rect clip, Rect fullCell) {
+        canvas.drawColor(HyperOsStyle.topWallpaperTint(ctx));
+        if (wallpaperBackdrop == null || layout == null) return;
+        int outer = canvas.save();
+        try {
+            canvas.scale((float) wallpaperBackdrop.getWidth() / layout.width,
+                    (float) wallpaperBackdrop.getHeight() / layout.height);
+            int clipped = canvas.save();
+            try {
+                canvas.clipRect(clip);
+                android.graphics.Paint plus = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                int color = HyperOsStyle.textSecondary(ctx);
+                int inner = canvas.save();
+                try {
+                    canvas.translate(fullCell.left, fullCell.top);
+                    canvas.clipRect(0, 0, fullCell.width(), fullCell.height());
+                    drawEmptyCellPlus(canvas, fullCell.width(), fullCell.height(), color, plus);
+                } finally { canvas.restoreToCount(inner); }
+            } finally { canvas.restoreToCount(clipped); }
+        } finally { canvas.restoreToCount(outer); }
+    }
+
+    /** 把 leash 与 cellBackground 同拍设在中心 factor 倍、alpha；只动任务层/子色层，绝不改父表面几何。 */
+    private void writeSideLaunchPopTransform(Object tx, Slot slot, Object leash, float factor, float alpha) {
+        float base = scaleFor(slot);
+        Rect logical = logicalBounds(slot);
+        int slotW = slot.rect == null ? 0 : slot.rect[2] - slot.rect[0];
+        int slotH = slot.rect == null ? 0 : slot.rect[3] - slot.rect[1];
+        float leashScale = base * factor;
+        float leashX = logical.width() * base * (1f - factor) * 0.5f;
+        float leashY = logical.height() * base * (1f - factor) * 0.5f;
+        float bgX = slotW * (1f - factor) * 0.5f;
+        float bgY = slotH * (1f - factor) * 0.5f;
+        XposedHelpers.callMethod(tx, "setPosition", leash, leashX, leashY);
+        XposedHelpers.callMethod(tx, "setMatrix", leash, leashScale, 0f, 0f, leashScale);
+        XposedHelpers.callMethod(tx, "setAlpha", leash, alpha);
+        try { XposedHelpers.callMethod(tx, "setWindowCrop", leash, logical); } catch (Throwable ignored) {}
+        XposedHelpers.callMethod(tx, "show", leash);
+        Object bg = slot.cellBackground;
+        if (bg != null) {
+            XposedHelpers.callMethod(tx, "setPosition", bg, bgX, bgY);
+            XposedHelpers.callMethod(tx, "setMatrix", bg, factor, 0f, 0f, factor);
+            XposedHelpers.callMethod(tx, "setAlpha", bg, alpha);
+            try { XposedHelpers.callMethod(tx, "setWindowCrop", bg, new Rect(0, 0, slotW, slotH)); } catch (Throwable ignored) {}
+            XposedHelpers.callMethod(tx, "show", bg);
+        }
+    }
+
+    /** 非动画态保护性复位：绝不让取消路径留下半透明/半缩放底板。 */
+    private void resetCellBackgroundTransform(Object tx, Slot slot) {
+        Object bg = slot.cellBackground;
+        if (bg == null) return;
+        try {
+            XposedHelpers.callMethod(tx, "setPosition", bg, 0f, 0f);
+            XposedHelpers.callMethod(tx, "setMatrix", bg, 1f, 0f, 0f, 1f);
+            XposedHelpers.callMethod(tx, "setAlpha", bg, 1f);
+            if (slot.rect != null)
+                XposedHelpers.callMethod(tx, "setWindowCrop", bg,
+                        new Rect(0, 0, slot.rect[2] - slot.rect[0], slot.rect[3] - slot.rect[1]));
+        } catch (Throwable ignored) {}
+    }
+
+    private void restoreSideLaunchPopSurface(Slot slot) {
+        if (slot == null || holdsLiveFlipZoom() || slot.promoting || !mayWriteSideSurface(slot)) return;
+        Object leash = getSurfaceField(slot.controller, "mTaskLeash");
+        if (leash == null || MiStepLiveSwapGuard.isGuardedSurface(leash)) return;
+        Object tx = null;
+        try {
+            tx = Class.forName("android.view.SurfaceControl$Transaction").getDeclaredConstructor().newInstance();
+            writeSideLaunchPopTransform(tx, slot, leash, 1f, 1f);
+            XposedHelpers.callMethod(tx, "apply");
+        } catch (Throwable error) {
+            log("side launch zoom pop restore failed slot=" + slot.index + ": " + error);
+        } finally { closeSurfaceObject(tx, "close"); }
+    }
+
+    private void startSideLaunchPop(final Slot slot, final int retry) {
+        if (!isActive(slot) || scene != ACTIVE || !slot.occupied || slot.parked
+                || slot.promoting || !slot.launchPopPending || slot.rect == null) {
+            cancelSideLaunchPop(slot, true);
+            return;
+        }
+        if (!android.animation.ValueAnimator.areAnimatorsEnabled()) {
+            cancelSideLaunchPop(slot, true);
+            return;
+        }
+        final Object liveLeash = getSurfaceField(slot.controller, "mTaskLeash");
+        final Object container = getSurfaceField(slot.controller, "mSurfaceControl");
+        if (liveLeash == null || container == null) {
+            if (retry < 10) {
+                final long gen = slot.launchPopGeneration;
+                final long epoch = sceneEpoch;
+                main.postDelayed(() -> {
+                    if (sceneEpoch == epoch && slot.launchPopGeneration == gen)
+                        startSideLaunchPop(slot, retry + 1);
+                }, 16L);
+            } else {
+                log("side launch zoom pop leash unavailable slot=" + slot.index);
+                cancelSideLaunchPop(slot, true);
+            }
+            return;
+        }
+        if (slot.launchPopBackdrop == null) beginSideLaunchPopBackdrop(slot);
+        ensureCellBackground(slot);
+
+        final long gen = slot.launchPopGeneration;
+        final long epoch = sceneEpoch;
+        final int slotW = slot.rect[2] - slot.rect[0];
+        final int slotH = slot.rect[3] - slot.rect[1];
+
+        // 原子第 0 帧：leash + cellBackground 中心 0.65×、alpha=0；同拍 container 恢复 workspaceAlpha 并 show。
+        Object tx = null;
+        try {
+            tx = Class.forName("android.view.SurfaceControl$Transaction").getDeclaredConstructor().newInstance();
+            writeSideLaunchPopTransform(tx, slot, liveLeash, SideLaunchZoomGeometry.START_SCALE, 0f);
+            XposedHelpers.callMethod(tx, "setAlpha", container, workspaceAlpha);
+            XposedHelpers.callMethod(tx, "show", container);
+            appendSlotViewport(tx, slot);
+            XposedHelpers.callMethod(tx, "apply");
+            slot.scaleSurface = liveLeash;
+            slot.scaleOnLeash = true;
+            slot.scaleTaskId = slot.taskId;
+            slot.scaleApplied = scaleFor(slot);
+        } catch (Throwable error) {
+            log("side launch zoom pop first frame failed slot=" + slot.index + ": " + error);
+            cancelSideLaunchPop(slot, true);
+            return;
+        } finally { closeSurfaceObject(tx, "close"); }
+
+        final android.view.animation.PathInterpolator ease =
+                new android.view.animation.PathInterpolator(0.22f, 0.85f, 0.18f, 1.0f);
+        final android.animation.ValueAnimator anim = android.animation.ValueAnimator.ofFloat(0f, 1f);
+        slot.launchPopAnimator = anim;
+        anim.setDuration(SideLaunchZoomGeometry.DURATION_MS);
+        anim.setStartDelay(SideLaunchZoomGeometry.START_DELAY_MS);
+        anim.setInterpolator(null);
+        anim.addUpdateListener(frame -> {
+            if (slot.launchPopAnimator != anim || slot.launchPopGeneration != gen
+                    || sceneEpoch != epoch || !isActive(slot) || !slot.occupied || slot.promoting) return;
+            try {
+                float raw = (Float) frame.getAnimatedValue();
+                float eased = ease.getInterpolation(raw);
+                Object current = getSurfaceField(slot.controller, "mTaskLeash");
+                if (current == null) return;
+                Rect logical = logicalBounds(slot);
+                SideLaunchZoomGeometry.Frame f = SideLaunchZoomGeometry.sample(raw, eased, scaleFor(slot),
+                        logical.width(), logical.height(), slotW, slotH);
+                slot.launchPopFactor = f.factor;
+                slot.launchPopAlpha = f.alpha;
+                Object t = null;
+                try {
+                    t = Class.forName("android.view.SurfaceControl$Transaction").getDeclaredConstructor().newInstance();
+                    writeSideLaunchPopTransform(t, slot, current, f.factor, f.alpha);
+                    appendSlotViewport(t, slot);
+                    XposedHelpers.callMethod(t, "apply");
+                } catch (Throwable error) {
+                    log("side launch zoom pop frame failed slot=" + slot.index + ": " + error);
+                } finally { closeSurfaceObject(t, "close"); }
+            } catch (Throwable error) {
+                log("side launch zoom pop frame failed slot=" + slot.index + ": " + error);
+            }
+        });
+        anim.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override public void onAnimationEnd(android.animation.Animator animation) {
+                if (slot.launchPopAnimator != anim) return;
+                finishSideLaunchPop(slot, gen);
+            }
+        });
+        log("side launch zoom pop start slot=" + slot.index + " task=" + slot.taskId
+                + " duration=" + SideLaunchZoomGeometry.DURATION_MS);
+        anim.start();
+    }
+
+    private void finishSideLaunchPop(Slot slot, long gen) {
+        if (slot == null || slot.launchPopGeneration != gen) return;
+        slot.launchPopAnimator = null;
+        slot.launchPopPending = false;
+        slot.launchPopFactor = 1f;
+        slot.launchPopAlpha = 1f;
+        restoreSideLaunchPopSurface(slot);
+        if (slot.launchPopLease != null) { slot.launchPopLease.restore(); slot.launchPopLease = null; }
+        updateHint(slot);
+        updateCellSurfaceVisibility(slot);
+        MiStepLiveBackdrop retiring = slot.launchPopBackdrop;
+        slot.launchPopBackdrop = null;
+        if (retiring != null) {
+            if (root != null) retiring.closeAfterFrame(root); else retiring.close();
+        }
+        log("side launch zoom pop finish slot=" + slot.index + " task=" + slot.taskId);
+        boolean defer = slot.launchPopDeferCompact;
+        slot.launchPopDeferCompact = false;
+        if (defer) main.post(this::compactCellsAfterCollection);
+    }
+
+    private void cancelSideLaunchPop(Slot slot, boolean restoreSurface) {
+        if (slot == null) return;
+        boolean hadPop = slot.launchPopPending || slot.launchPopAnimator != null
+                || slot.launchPopBackdrop != null || slot.launchPopLease != null;
+        if (!hadPop) return;
+        slot.launchPopGeneration++;
+        android.animation.ValueAnimator animator = slot.launchPopAnimator;
+        slot.launchPopAnimator = null;
+        if (animator != null) animator.cancel();
+        slot.launchPopPending = false;
+        slot.launchPopDeferCompact = false;
+        slot.launchPopFactor = 1f;
+        slot.launchPopAlpha = 1f;
+        if (slot.launchPopLease != null) { slot.launchPopLease.restore(); slot.launchPopLease = null; }
+        if (slot.launchPopBackdrop != null) {
+            slot.launchPopBackdrop.close();
+            slot.launchPopBackdrop = null;
+        }
+        if (restoreSurface && slot.occupied && !slot.parked) {
+            restoreSideLaunchPopSurface(slot);
+            updateHint(slot);
+            updateCellSurfaceVisibility(slot);
+        } else if (slot.hint != null) updateHint(slot);
+    }
+
+    private void cancelAllSideLaunchPops() {
+        for (Slot slot : slots) cancelSideLaunchPop(slot, true);
+    }
+
     private static void log(String msg) {
         try { RuntimeDiagnosticEvents.fromHostLog(msg); } catch(Throwable ignored) {}
         android.util.Log.i(TAG, msg);
@@ -10159,9 +13288,3 @@ public final class MiStepHost {
         }
     }
 }
-
-
-
-
-
-

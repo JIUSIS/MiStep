@@ -3,6 +3,11 @@ package com.jiusis.mistep;
 /** Bounds snapshots and previews while retaining the newest complete Unicode characters. */
 final class RuntimeLogText {
     static final int CAPACITY = 512 * 1024, PREVIEW = 42 * 1024;
+    private static final String[] TAGS = {"MiStepProbe", "MiStepRuntime", "MiStepHomeTrace",
+            "MiStepReturnTrace", "MiStepRaw", "MiStepRawInput", "MiStepDrag", "MiStepDiagnostics"};
+    private static final java.util.regex.Pattern LOGLINE = java.util.regex.Pattern.compile(
+            "(?m)^(?:\\d{2}-\\d{2}[^\\r\\n]{1,100} [VDIWEFAS]/?\\s*)?(?:"
+                    + String.join("|", TAGS) + ")\\s*:");
     private static final String OMITTED = "[较早内容已省略，仅保留近期日志]\n";
     private RuntimeLogText() {}
 
@@ -31,9 +36,9 @@ final class RuntimeLogText {
     }
 
     static boolean hasEntries(String text) {
-        return text.contains("MiStepProbe:") || text.contains("MiStepRuntime:")
-                || text.contains("MiStepHomeTrace:") || text.contains("MiStepReturnTrace:") || text.contains("MiStepRaw:")
-                || text.contains("[com.jiusis.mistep,") || text.contains("[Mi Step]")
+        return LOGLINE.matcher(text).find() || text.contains("[com.jiusis.mistep,") || text.contains("[Mi Step]")
                 || text.contains("[MiStep]");
     }
+
+    static String logcatFilters() { return String.join(":V ", TAGS) + ":V"; }
 }

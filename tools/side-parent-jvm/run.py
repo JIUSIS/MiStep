@@ -75,12 +75,23 @@ public class SideParentRegression {
    return controller instanceof Controller c && c.task==taskId && token.equals(borrowed.get(c));
   }
  }
+ static class MiStepLegacyTaskMotion {
+  static final Map<Controller,Object> borrowed=new IdentityHashMap<>();
+  static boolean isBorrowingPeer(Object controller,int taskId,Object token){
+   return controller instanceof Controller c && c.task==taskId && token.equals(borrowed.get(c));
+  }
+ }
  static class View {int width=300,height=640;Rect clip;int getWidth(){return width;}int getHeight(){return height;}Rect getClipBounds(){return clip;}}
  static class Slot {int index,taskId,sideRow=-1,windowMode=6,currentMode=6;long taskEpoch=3;Object taskToken=new Object(),crop=new Object();Controller controller=new Controller();View view=new View();boolean occupied=true,promoting,launching,closing,frozen,parked,sideShown,render=true,writable=true;float scale=.247f;Slot(int i){index=i;taskId=100+i;controller.task=taskId;controller.token=taskToken;controller.mTaskLeash=new Leash();controller.mSurfaceControl=new Leash();}}
  final Slot[] slots={new Slot(0),new Slot(1),new Slot(2),new Slot(3),new Slot(4)};
- boolean presentsSlot(Slot s){return true;}
+ boolean hideSlot3;boolean legacyMode=true;
+ boolean presentsSlot(Slot s){return !(hideSlot3 && s.index==3);}
+ boolean legacyTaskView(Slot s){return legacyMode;}
  final Queue<Runnable> shell=new ArrayDeque<>();static class Main {Queue<Runnable> q=new ArrayDeque<>();void post(Runnable r){q.add(r);}}final Main main=new Main();int scales;boolean queueAvailable=true;
  public static class Transitions {int calls;public void setTaskViewVisible(Controller c,boolean visible){calls++;/* OEM no-op: already visible */}}final Transitions transitions=new Transitions();
+ static class ShellCompat {static void setTaskViewVisible(Object transitions,Object controller,boolean visible){
+  ((Transitions)transitions).setTaskViewVisible((Controller)controller,visible);
+ }}
  boolean executeOnShell(Runnable r){if(!queueAvailable)return false;shell.add(r);return true;}
  final Map<Object,Boolean> focusable=new HashMap<>();
  boolean applyWct(String name,Object wct){focusable.putAll(((android.window.WindowContainerTransaction)wct).focusable);return true;}
@@ -102,6 +113,8 @@ public class SideParentRegression {
  static void closeSurfaceObject(Object o,String m){if(o!=null)XposedHelpers.callMethod(o,m);}
  static class XposedHelpers {static Object getObjectField(Object o,String n){try{var f=o.getClass().getDeclaredField(n);f.setAccessible(true);return f.get(o);}catch(Exception e){throw new RuntimeException(e);}}static Object callMethod(Object o,String n,Object...args){for(var m:o.getClass().getDeclaredMethods())if(m.getName().equals(n)&&m.getParameterCount()==args.length)try{m.setAccessible(true);return m.invoke(o,args);}catch(ReflectiveOperationException e){throw new RuntimeException(e);}throw new IllegalStateException(n);}}
  ACTUAL
+ boolean sideScrolling;
+ boolean keepsOffscreenSideAlive(Slot slot){return slot!=null && SideViewportKeepAlivePolicy.keepsOffscreenAlive(sideScrolling, slot.sideRow, slot.occupied, slot.launching, slot.promoting, slot.parked);}
  static int checks;static void check(boolean x,String m){checks++;if(!x)throw new AssertionError(m);}
  static SideParentRegression fresh(){Transaction.all.clear();return new SideParentRegression();}
  void drain(){while(!shell.isEmpty())shell.remove().run();while(!main.q.isEmpty())main.q.remove().run();}
@@ -167,6 +180,14 @@ public class SideParentRegression {
   h.appendWorkspaceSurfaces(finish,h.workspaceFinishes.take(finish));finish.apply();
   check(peerLeash1.parent==peer1.controller.mSurfaceControl&&peerLeash2.parent==peer2.controller.mSurfaceControl
     &&peerLeash1.layer==0&&peerLeash2.layer==0,"finished or aborted peer leases allow canonical recovery");
+  // 验证 MIUI 14 Legacy 翻边借出同伴副任务期间同样豁免 retained surface 抢回。
+  var legacyStart=new Transaction();
+  MiStepLegacyTaskMotion.borrowed.put(peer1.controller,peer1.taskToken);
+  legacyStart.reparent(peerLeash1,animatedParent);legacyStart.setLayer(peerLeash1,4);
+  h.appendRetainedSurfaces(legacyStart,List.of(new RenderBinding(peer1,h.sceneEpoch,peer1.controller.mTaskLeash,peer1.controller.mSurfaceControl)));
+  legacyStart.apply();
+  check(peerLeash1.parent==animatedParent&&peerLeash1.layer==4,"legacy flip borrowed peer kept its animation parent");
+  MiStepLegacyTaskMotion.borrowed.clear();
   h=fresh();h.retainedForLock=true;h.keyguardWindowHidden=true;
   h.restoreRetainedWorkspaceSurfaces();
   check(Transaction.all.size()==1&&Transaction.all.get(0).applies==1&&Transaction.all.get(0).closes==1,"unlock surface transaction applied and closed synchronously");
@@ -219,12 +240,18 @@ public class SideParentRegression {
   check(!h.focusable.containsKey(h.slots[1].taskToken),"a real fullscreen task never receives a side focus update");
   h.focusable.clear();h.syncSideViewportFocus();h.sceneEpoch++;h.drain();
   check(h.focusable.isEmpty(),"queued focus changes cannot cross an exit or resume");
+  // beta59 closeout: real SideViewportKeepAlivePolicy keeps modern offscreen occupied rows awake, fixed 3-slot does not.
+  h=fresh();h.legacyMode=false;h.hideSlot3=true;h.slots[3].sideRow=4;h.slots[3].sideShown=false;h.reassertSideTaskViews("keepalive-fixed");h.drain();check(h.transitions.calls==2,"fixed 3-slot mode keeps offscreen occupied row asleep (only visible 2 wake)");
+  h=fresh();h.legacyMode=false;h.hideSlot3=true;h.sideScrolling=true;h.slots[3].sideRow=4;h.slots[3].sideShown=false;h.reassertSideTaskViews("keepalive-infinite");h.drain();check(h.transitions.calls==3,"infinite window modern path wakes offscreen occupied row plus visible rows");
+  h.syncSideViewportFocus();h.drain();check(Boolean.FALSE.equals(h.focusable.get(h.slots[3].taskToken)),"offscreen keepalive row stays non-focusable (sideShown=false)");
+  h=fresh();h.legacyMode=false;h.hideSlot3=true;h.sideScrolling=true;h.slots[3].sideRow=4;h.slots[3].parked=true;h.reassertSideTaskViews("keepalive-parked");h.drain();check(h.transitions.calls==2,"parked offscreen row is not kept awake");
   System.out.println("actual side parent repair checks="+checks+" passed");
  }
 }'''.replace('ACTUAL', actual)
 (out/'SurfaceControl.java').write_text(stub, encoding='utf8')
 (out/'WindowContainerTransaction.java').write_text(focus_stub, encoding='utf8')
+body += '\nfinal class MiStepLiveSwapGuard { static boolean isGuardedSurface(Object o){return false;} }\n'
 (out/'SideParentRegression.java').write_text(body, encoding='utf8')
 jdk = Path(os.environ['MISTEP_JAVA_BIN'])
-subprocess.run([str(jdk/'javac.exe'), '-encoding', 'UTF-8', '--release', '17', '-d', str(out), str(out/'SurfaceControl.java'), str(out/'WindowContainerTransaction.java'), str(out/'SideParentRegression.java'), str(root/'tools/test-stubs/android/graphics/Rect.java'), str(src/'FinishTransactions.java'), str(src/'MiStepLayout.java')], check=True)
+subprocess.run([str(jdk/'javac.exe'), '-encoding', 'UTF-8', '--release', '17', '-d', str(out), str(out/'SurfaceControl.java'), str(out/'WindowContainerTransaction.java'), str(out/'SideParentRegression.java'), str(root/'tools/test-stubs/android/graphics/Rect.java'), str(src/'FinishTransactions.java'), str(src/'MiStepLayout.java'), str(src/'WorkspaceEntryCubeGeometry.java'), str(src/'SideViewportKeepAlivePolicy.java')], check=True)
 subprocess.run([str(jdk/'java.exe'), '-cp', str(out), 'com.jiusis.mistep.SideParentRegression'], check=True)

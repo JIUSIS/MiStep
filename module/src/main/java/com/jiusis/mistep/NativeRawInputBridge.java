@@ -17,21 +17,39 @@ final class NativeRawInputBridge {
     static void install() {
         try {
             if (!java.util.Arrays.asList(Build.SUPPORTED_ABIS).contains("arm64-v8a")) {
+                RuntimeDiagnosticEvents.rawInput("unsupported-abi", "false");
                 XposedBridge.log("MiStepProbe: native raw unsupported ABI; hook skipped");
                 return;
             }
-            String profile = profileForDeviceLibraries();
-            if (profile == null) {
+            String profile = null;
+            try {
+                profile = profileForDeviceLibraries();
+            } catch (java.io.IOException absent) {
+                // 非标准系统库路径或不可读：继续走通用回退判定。
+            }
+            // 未命中 4 个已知指纹时，只要是 arm64 且系统装有 inputflinger 仍加载原生库，
+            // 由 C++ 侧按 ELF 符号动态定位（其余机型、平板与 OTA 不再直接放弃）。
+            boolean generic = profile == null && genericFallbackAvailable();
+            if (profile == null && !generic) {
+                RuntimeDiagnosticEvents.rawInput("unsupported-profile", "false");
                 XposedBridge.log("MiStepProbe: native raw profile unknown; hook skipped");
                 return;
             }
             System.loadLibrary("mistep_raw");
             loaded = true;
-            XposedBridge.log("MiStepProbe: native raw library loaded profile=" + profile);
+            RuntimeDiagnosticEvents.rawInput(generic ? "arm64-dynamic" : profile, "UNKNOWN");
+            XposedBridge.log("MiStepProbe: native raw library loaded profile="
+                    + (generic ? "arm64-dynamic" : profile));
             update(1, 0, 0);
         } catch (Throwable error) {
+            RuntimeDiagnosticEvents.rawInput("load-failed", "false");
             XposedBridge.log("MiStepProbe: native raw load unavailable " + error);
         }
+    }
+
+    /** 通用回退条件：arm64 且系统存在 inputflinger（符号定位可用）。 */
+    private static boolean genericFallbackAvailable() {
+        return new java.io.File("/system/lib64/libinputflinger.so").canRead();
     }
 
     private static String profileForDeviceLibraries() throws Exception {
@@ -76,8 +94,13 @@ final class NativeRawInputBridge {
             if (lastReady == null || lastReady.booleanValue() != ready) {
                 XposedBridge.log("MiStepProbe: native raw signed publish ready=" + ready);
                 lastReady = ready;
+                RuntimeDiagnosticEvents.rawInput(null, Boolean.toString(ready));
             }
         } catch (Throwable error) {
+            if (lastReady != null) {
+                lastReady = null;
+                RuntimeDiagnosticEvents.rawInput(null, "UNKNOWN");
+            }
             XposedBridge.log("MiStepProbe: native raw update unavailable " + error);
         }
     }
